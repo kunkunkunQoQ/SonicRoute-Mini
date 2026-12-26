@@ -1,0 +1,111 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "x64-debug",
+      "displayName": "MSVC x64 Debug (NMake /MTd)",
+      "generator": "NMake Makefiles",
+      "binaryDir": "${sourceDir}/build/x64-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_DEPENDS_USE_COMPILER": "OFF",
+        "SR_AUDIO_ENABLE_RT_MIRROR": "ON",
+        "SR_BUILD_AUDIO_CORE_DLL": "ON",
+        "SR_BUILD_APP": "ON",
+        "SR_BUILD_TESTS": "ON",
+        "SR_ENABLE_LTCG": "OFF",
+        "SR_HYBRID_INBOX_UCRT": "OFF"
+      }
+    },
+    {
+      "name": "x64-release",
+      "displayName": "MSVC x64 Release (NMake /MT + LTCG)",
+      "generator": "NMake Makefiles",
+      "binaryDir": "${sourceDir}/build/x64-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_DEPENDS_USE_COMPILER": "OFF",
+        "SR_AUDIO_ENABLE_RT_MIRROR": "ON",
+        "SR_BUILD_AUDIO_CORE_DLL": "ON",
+        "SR_BUILD_APP": "ON",
+        "SR_BUILD_TESTS": "ON",
+        "SR_ENABLE_LTCG": "ON",
+        "SR_HYBRID_INBOX_UCRT": "OFF"
+      }
+    },
+    {
+      "name": "x64-release-hybrid-ucrt",
+      "displayName": "MSVC x64 Release (Hybrid Inbox UCRT Size-Opt)",
+      "generator": "NMake Makefiles",
+      "binaryDir": "${sourceDir}/build/x64-release-hybrid-ucrt",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_DEPENDS_USE_COMPILER": "OFF",
+        "SR_AUDIO_ENABLE_RT_MIRROR": "ON",
+        "SR_BUILD_AUDIO_CORE_DLL": "OFF",
+        "SR_BUILD_APP": "ON",
+        "SR_BUILD_TESTS": "OFF",
+        "SR_ENABLE_LTCG": "ON",
+        "SR_HYBRID_INBOX_UCRT": "ON"
+      }
+    },
+    {
+      "name": "x64-mainline-aot-lib",
+      "displayName": "MSVC x64 Mainline NativeAOT Audio Core (/MT, NO /GL)",
+      "generator": "NMake Makefiles",
+      "binaryDir": "${sourceDir}/build/x64-mainline-aot-lib",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_DEPENDS_USE_COMPILER": "OFF",
+        "SR_AUDIO_ENABLE_RT_MIRROR": "ON",
+        "SR_BUILD_AUDIO_CORE_DLL": "ON",
+        "SR_BUILD_APP": "OFF",
+        "SR_BUILD_TESTS": "OFF",
+        "SR_ENABLE_LTCG": "OFF",
+        "SR_HYBRID_INBOX_UCRT": "OFF"
+      }
+    },
+    {
+      "name": "arm64-release",
+      "displayName": "MSVC ARM64 Release (NMake /MT + LTCG)",
+      "generator": "NMake Makefiles",
+      "binaryDir": "${sourceDir}/build/arm64-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_DEPENDS_USE_COMPILER": "OFF",
+        "CMAKE_SYSTEM_NAME": "Windows",
+        "CMAKE_SYSTEM_PROCESSOR": "ARM64",
+        "SR_AUDIO_ENABLE_RT_MIRROR": "ON",
+        "SR_BUILD_AUDIO_CORE_DLL": "OFF",
+        "SR_BUILD_APP": "ON",
+        "SR_BUILD_TESTS": "OFF",
+        "SR_ENABLE_LTCG": "ON",
+        "SR_HYBRID_INBOX_UCRT": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "x64-debug", "configurePreset": "x64-debug" },
+    { "name": "x64-release", "configurePreset": "x64-release" },
+    { "name": "x64-release-hybrid-ucrt", "configurePreset": "x64-release-hybrid-ucrt" },
+    { "name": "x64-mainline-aot-lib", "configurePreset": "x64-mainline-aot-lib" },
+    { "name": "arm64-release", "configurePreset": "arm64-release" }
+  ],
+  "testPresets": [
+    {
+      "name": "x64-debug-tests",
+      "configurePreset": "x64-debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "x64-release-tests",
+      "configurePreset": "x64-release",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

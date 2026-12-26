@@ -1,0 +1,26 @@
+LIBRARY SonicRoute.AudioCore
+EXPORTS
+    sr_abi_query
+    sr_engine_create
+    sr_engine_destroy
+    sr_engine_read_snapshot
+    sr_engine_read_peaks
+    sr_engine_set_peak_metering
+    sr_engine_set_endpoint_watch
+    sr_engine_set_foreground_pid
+    sr_engine_notify_power_resume
+    sr_engine_set_default_device
+    sr_engine_set_app_route
+    sr_engine_reset_all_app_routes
+    sr_engine_set_device_volume
+    sr_engine_set_app_volume
+    sr_engine_set_global_mic_mute
+    sr_mirror_start
+    sr_mirror_update_gain
+    sr_mirror_get_stats
+    sr_mirror_stop
+    sr_dsp_apply_gain_f32
+    sr_dsp_sanitize_f32
+    sr_dsp_pcm16_to_f32
+    sr_dsp_f32_to_pcm16
+    sr_dsp_stereo_to_surround_f32

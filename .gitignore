@@ -1,0 +1,27 @@
+# Build outputs
+/build/
+/out/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+
+# IDE & local tools
+/.vs/
+/.vscode/
+/.idea/
+*.user
+*.suo
+*.sln.docstates
+CMakeUserPresets.json
+
+# Logs, dumps & local scratch design previews
+*.log
+*.dmp
+docs/*-proposals.html
+portable
+config.json
+config.json.bak
