@@ -125,6 +125,7 @@ struct AppAudioInfo {
     uint32_t              session_count      = 0;
     std::vector<uint32_t> sibling_pids;
     std::vector<std::wstring> mirror_sink_ids;
+    std::vector<std::wstring> active_render_ids; // Actual active sessions, independent of saved policy.
     DiagnosticFlags       diagnostics        = DiagnosticFlags::None;
     uint32_t              peak_slot          = kMaxPeakSlots;
 };
@@ -256,6 +257,7 @@ struct MirrorSpec {
     std::wstring target_device_id;
     float        gain             = 1.0f; // 0.0..3.0
     bool         muted            = false;
+    bool         avoid_native_output = false; // Mini UI: suspend when Windows already plays here.
 };
 
 struct MirrorStats {

@@ -21,7 +21,11 @@ std::wstring NormalizeDirForHash(std::wstring_view dir) {
     for (wchar_t& c : norm) {
         if (c == L'/') c = L'\\';
     }
-    while (norm.size() > 3 && norm.back() == L'\\') {
+    const size_t min_len = (norm.size() >= 7 && norm[0] == L'\\' && norm[1] == L'\\'
+                         && norm[2] == L'?' && norm[3] == L'\\' && norm[5] == L':' && norm[6] == L'\\')
+        ? 7u
+        : 3u;
+    while (norm.size() > min_len && norm.back() == L'\\') {
         norm.pop_back();
     }
     return norm;
@@ -56,11 +60,25 @@ void CancelAndDrain(HANDLE pipe, OVERLAPPED& pending) noexcept {
     (void)::GetOverlappedResult(pipe, &pending, &ignored, TRUE);
 }
 
-bool ReadOverlappedPipeAll(HANDLE pipe, HANDLE event, std::string& out_data, uint32_t timeout_ms) {
+DWORD RemainingTimeoutMs(ULONGLONG deadline_tick) noexcept {
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= deadline_tick) {
+        return 0u;
+    }
+    const ULONGLONG rem = deadline_tick - now;
+    return rem > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<DWORD>(rem);
+}
+
+bool ReadOverlappedPipeAll(HANDLE pipe, HANDLE event, std::string& out_data, ULONGLONG deadline_tick) {
     out_data.clear();
     char buf[4096]{};
 
     while (out_data.size() < kMaxIpcReplyBytes) {
+        const DWORD wait_budget = RemainingTimeoutMs(deadline_tick);
+        if (wait_budget == 0u) {
+            return false;
+        }
+
         ::ResetEvent(event);
         OVERLAPPED ov{};
         ov.hEvent = event;
@@ -78,7 +96,7 @@ bool ReadOverlappedPipeAll(HANDLE pipe, HANDLE event, std::string& out_data, uin
             if (err != ERROR_IO_PENDING) {
                 return false;
             }
-            const DWORD wait_res = ::WaitForSingleObject(event, timeout_ms);
+            const DWORD wait_res = ::WaitForSingleObject(event, wait_budget);
             if (wait_res != WAIT_OBJECT_0) {
                 CancelAndDrain(pipe, ov);
                 return false;
@@ -180,6 +198,9 @@ bool WriteIpcReply(std::wstring_view reply_pipe_name, std::string_view utf8_repl
     if (!IsValidReplyPipeName(reply_pipe_name)) {
         return false;
     }
+    if (utf8_reply_json.size() > kMaxIpcReplyBytes) {
+        return false;
+    }
     wchar_t pipe_z[128]{};
     if (reply_pipe_name.size() >= std::size(pipe_z)) {
         return false;
@@ -187,27 +208,58 @@ bool WriteIpcReply(std::wstring_view reply_pipe_name, std::string_view utf8_repl
     wmemcpy(pipe_z, reply_pipe_name.data(), reply_pipe_name.size());
     pipe_z[reply_pipe_name.size()] = L'\0';
 
+    // Use SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS to prevent token impersonation by a
+    // rogue pipe server, and FILE_FLAG_OVERLAPPED so a small/un-drained pipe cannot deadlock
+    // the primary UI thread.
     UniqueFileHandle h(::CreateFileW(
         pipe_z,
         GENERIC_WRITE,
         0,
         nullptr,
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
         nullptr));
     if (!h) {
         return false;
     }
 
-    const size_t to_send = utf8_reply_json.size() > kMaxIpcReplyBytes
-        ? kMaxIpcReplyBytes
-        : utf8_reply_json.size();
+    UniqueHandle ev(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!ev) {
+        return false;
+    }
+
+    constexpr ULONGLONG kReplyWriteTimeoutMs = 250ULL;
+    const ULONGLONG deadline_tick = ::GetTickCount64() + kReplyWriteTimeoutMs;
 
     size_t offset = 0;
-    while (offset < to_send) {
-        const DWORD chunk = static_cast<DWORD>(to_send - offset);
+    while (offset < utf8_reply_json.size()) {
+        const DWORD wait_budget = RemainingTimeoutMs(deadline_tick);
+        if (wait_budget == 0u) {
+            return false;
+        }
+
+        ::ResetEvent(ev.Get());
+        OVERLAPPED ov{};
+        ov.hEvent = ev.Get();
+
+        const DWORD chunk = static_cast<DWORD>(utf8_reply_json.size() - offset);
         DWORD written = 0;
-        if (::WriteFile(h.Get(), utf8_reply_json.data() + offset, chunk, &written, nullptr) == FALSE || written == 0) {
+        const BOOL ok = ::WriteFile(h.Get(), utf8_reply_json.data() + offset, chunk, &written, &ov);
+        if (!ok) {
+            const DWORD err = ::GetLastError();
+            if (err != ERROR_IO_PENDING) {
+                return false;
+            }
+            const DWORD wait_res = ::WaitForSingleObject(ev.Get(), wait_budget);
+            if (wait_res != WAIT_OBJECT_0) {
+                CancelAndDrain(h.Get(), ov);
+                return false;
+            }
+            if (::GetOverlappedResult(h.Get(), &ov, &written, FALSE) == FALSE) {
+                return false;
+            }
+        }
+        if (written == 0) {
             return false;
         }
         offset += static_cast<size_t>(written);
@@ -227,11 +279,31 @@ bool SendCommandToPrimary(
         out_reply_json->clear();
     }
 
+    const ULONGLONG deadline_tick = ::GetTickCount64() + static_cast<ULONGLONG>(timeout_ms);
     const InstanceNames names = BuildInstanceNames(data_dir);
-    HWND primary_hwnd = ::FindWindowW(names.host_window_name.c_str(), names.host_window_name.c_str());
+
+    auto find_primary = [&names]() noexcept -> HWND {
+        HWND hwnd = ::FindWindowW(names.host_window_name.c_str(), names.host_window_name.c_str());
+        if (hwnd == nullptr) {
+            hwnd = ::FindWindowExW(
+                HWND_MESSAGE, nullptr, names.host_window_name.c_str(), names.host_window_name.c_str());
+        }
+        return hwnd;
+    };
+
+    HWND primary_hwnd = find_primary();
     if (primary_hwnd == nullptr) {
-        primary_hwnd = ::FindWindowExW(
-            HWND_MESSAGE, nullptr, names.host_window_name.c_str(), names.host_window_name.c_str());
+        // Close the startup handoff race between mutex acquisition and host window creation:
+        // only retry briefly if the primary instance mutex actually exists.
+        UniqueHandle existing_mutex(::OpenMutexW(SYNCHRONIZE, FALSE, names.mutex_name.c_str()));
+        if (existing_mutex) {
+            const ULONGLONG startup_cap = ::GetTickCount64() + (timeout_ms < 500u ? timeout_ms : 500u);
+            const ULONGLONG retry_until = startup_cap < deadline_tick ? startup_cap : deadline_tick;
+            while (primary_hwnd == nullptr && ::GetTickCount64() < retry_until) {
+                ::Sleep(25u);
+                primary_hwnd = find_primary();
+            }
+        }
     }
     if (primary_hwnd == nullptr) {
         return false;
@@ -300,6 +372,14 @@ bool SendCommandToPrimary(
     cds.cbData = static_cast<DWORD>(sizeof(payload));
     cds.lpData = &payload;
 
+    const DWORD send_budget = RemainingTimeoutMs(deadline_tick);
+    if (send_budget == 0u) {
+        if (connect_pending && reply_pipe) {
+            CancelAndDrain(reply_pipe.Get(), connect_ov);
+        }
+        return false;
+    }
+
     DWORD_PTR msg_result = 0;
     const LRESULT sent = ::SendMessageTimeoutW(
         primary_hwnd,
@@ -307,7 +387,7 @@ bool SendCommandToPrimary(
         0,
         reinterpret_cast<LPARAM>(&cds),
         SMTO_ABORTIFHUNG | SMTO_BLOCK,
-        timeout_ms,
+        send_budget,
         &msg_result);
 
     if (sent == 0 || msg_result == 0) {
@@ -321,7 +401,10 @@ bool SendCommandToPrimary(
         if (!reply_pipe || !ov_event) return false;
         bool connected = !connect_pending;
         if (connect_pending) {
-            const DWORD wait_res = ::WaitForSingleObject(ov_event.Get(), timeout_ms);
+            const DWORD conn_budget = RemainingTimeoutMs(deadline_tick);
+            const DWORD wait_res = conn_budget > 0u
+                ? ::WaitForSingleObject(ov_event.Get(), conn_budget)
+                : WAIT_TIMEOUT;
             if (wait_res == WAIT_OBJECT_0) {
                 DWORD dummy = 0;
                 connected = (::GetOverlappedResult(reply_pipe.Get(), &connect_ov, &dummy, FALSE) != FALSE);
@@ -329,7 +412,14 @@ bool SendCommandToPrimary(
                 CancelAndDrain(reply_pipe.Get(), connect_ov);
             }
         }
-        if (!connected || !ReadOverlappedPipeAll(reply_pipe.Get(), ov_event.Get(), *out_reply_json, timeout_ms)
+        if (connected && primary_pid != 0u) {
+            ULONG client_pid = 0;
+            if (::GetNamedPipeClientProcessId(reply_pipe.Get(), &client_pid) == FALSE ||
+                client_pid != primary_pid) {
+                connected = false;
+            }
+        }
+        if (!connected || !ReadOverlappedPipeAll(reply_pipe.Get(), ov_event.Get(), *out_reply_json, deadline_tick)
             || out_reply_json->empty()) {
             out_reply_json->clear();
             return false;

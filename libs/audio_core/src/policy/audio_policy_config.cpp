@@ -56,6 +56,9 @@ HRESULT AudioPolicyConfig::EnsureInitialized() noexcept {
     if (factory_) {
         return S_OK;
     }
+    if (init_permanently_failed_) {
+        return cached_init_hr_;
+    }
 
     detail::HStringGuard class_id;
     HRESULT hr = class_id.Assign(kRuntimeClassName);
@@ -75,12 +78,18 @@ HRESULT AudioPolicyConfig::EnsureInitialized() noexcept {
     }
     if (FAILED(hr)) {
         factory_.Reset();
+        if (hr == E_NOINTERFACE || hr == REGDB_E_CLASSNOTREG) {
+            init_permanently_failed_ = true;
+            cached_init_hr_          = hr;
+        }
     }
     return hr;
 }
 
 void AudioPolicyConfig::Reset() noexcept {
     factory_.Reset();
+    init_permanently_failed_ = false;
+    cached_init_hr_          = S_OK;
 }
 
 HRESULT AudioPolicyConfig::ReadRawRole(uint32_t pid, EDataFlow eflow, ERole role, std::wstring& out_packed) noexcept {

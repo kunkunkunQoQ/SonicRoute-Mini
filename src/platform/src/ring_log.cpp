@@ -28,18 +28,24 @@ static_assert((kRingLogCapacity & (kRingLogCapacity - 1)) == 0, "kRingLogCapacit
 RingLogSlot           g_slots[kRingLogCapacity];
 std::atomic<uint64_t> g_write_ticket{0};
 
-void CopySanitizedAscii(char* dst, size_t dst_cap, const char* src) noexcept {
+void CopySanitizedAsciiBounded(char* dst, size_t dst_cap, const char* src, size_t src_max) noexcept {
     if (dst_cap == 0) return;
-    if (src == nullptr) {
+    if (src == nullptr || src_max == 0) {
         dst[0] = '\0';
         return;
     }
+    const size_t limit = (dst_cap - 1u < src_max) ? (dst_cap - 1u) : src_max;
     size_t i = 0;
-    for (; i + 1 < dst_cap && src[i] != '\0'; ++i) {
+    for (; i < limit && src[i] != '\0'; ++i) {
         const char c = src[i];
         dst[i] = (c == '\r' || c == '\n' || c == '\t') ? ' ' : c;
     }
     dst[i] = '\0';
+}
+
+void CopySanitizedAscii(char* dst, size_t dst_cap, const char* src) noexcept {
+    if (dst_cap == 0) return;
+    CopySanitizedAsciiBounded(dst, dst_cap, src, dst_cap - 1u);
 }
 
 const char* LevelToTag(LogLevel level) noexcept {
@@ -67,8 +73,8 @@ bool TryReadSlot(uint64_t ticket, RingLogEntry& out) noexcept {
     out.qpc_ticks = slot.qpc_ticks;
     out.tid       = slot.tid;
     out.level     = static_cast<LogLevel>(slot.level);
-    CopySanitizedAscii(out.tag, sizeof(out.tag), slot.tag);
-    CopySanitizedAscii(out.msg, sizeof(out.msg), slot.msg);
+    CopySanitizedAsciiBounded(out.tag, sizeof(out.tag), slot.tag, sizeof(slot.tag));
+    CopySanitizedAsciiBounded(out.msg, sizeof(out.msg), slot.msg, sizeof(slot.msg));
 
     std::atomic_thread_fence(std::memory_order_acquire);
     const uint64_t s2 = slot.seq.load(std::memory_order_relaxed);
@@ -99,8 +105,25 @@ void EnsureParentDirStack(const wchar_t* file_path) noexcept {
     }
 
     size_t start = 0;
-    if (last_sep >= 3 && buf[1] == L':' && buf[2] == L'\\') {
+    if (last_sep >= 7 && buf[0] == L'\\' && buf[1] == L'\\' && buf[2] == L'?' && buf[3] == L'\\') {
+        if (last_sep >= 8 && (buf[4] == L'U' || buf[4] == L'u') && (buf[5] == L'N' || buf[5] == L'n')
+            && (buf[6] == L'C' || buf[6] == L'c') && buf[7] == L'\\') {
+            size_t srv = 8;
+            while (srv < last_sep && buf[srv] != L'\\') ++srv;
+            size_t share = (srv < last_sep) ? (srv + 1) : last_sep;
+            while (share < last_sep && buf[share] != L'\\') ++share;
+            start = (share < last_sep) ? (share + 1) : last_sep;
+        } else if (buf[5] == L':' && buf[6] == L'\\') {
+            start = 7;
+        }
+    } else if (last_sep >= 3 && buf[1] == L':' && buf[2] == L'\\') {
         start = 3;
+    } else if (last_sep >= 2 && buf[0] == L'\\' && buf[1] == L'\\') {
+        size_t srv = 2;
+        while (srv < last_sep && buf[srv] != L'\\') ++srv;
+        size_t share = (srv < last_sep) ? (srv + 1) : last_sep;
+        while (share < last_sep && buf[share] != L'\\') ++share;
+        start = (share < last_sep) ? (share + 1) : last_sep;
     }
     for (size_t i = start; i <= last_sep; ++i) {
         if (buf[i] == L'\\' || buf[i] == L'\0') {
@@ -148,7 +171,8 @@ void PruneOldLogFilesStack(const wchar_t* full_path, uint32_t max_keep) noexcept
     dir[last_sep] = L'\0';
 
     wchar_t pattern[540]{};
-    if (swprintf_s(pattern, L"%ls\\*%ls", dir, ext) < 0) {
+    const int pat_len = _snwprintf_s(pattern, std::size(pattern), _TRUNCATE, L"%ls\\*%ls", dir, ext);
+    if (pat_len <= 0 || static_cast<size_t>(pat_len) >= std::size(pattern) - 1u) {
         return;
     }
 
@@ -213,8 +237,9 @@ void PruneOldLogFilesStack(const wchar_t* full_path, uint32_t max_keep) noexcept
             }
         }
         if (!keep) {
-            wchar_t del_path[640]{};
-            if (swprintf_s(del_path, L"%ls\\%ls", dir, fd.cFileName) > 0) {
+            wchar_t del_path[780]{};
+            const int dlen = _snwprintf_s(del_path, std::size(del_path), _TRUNCATE, L"%ls\\%ls", dir, fd.cFileName);
+            if (dlen > 0 && static_cast<size_t>(dlen) < std::size(del_path) - 1u) {
                 ::DeleteFileW(del_path);
             }
         }
@@ -228,9 +253,10 @@ void Log(LogLevel level, const char* tag, const char* msg) noexcept {
     const uint64_t ticket = g_write_ticket.fetch_add(1ULL, std::memory_order_relaxed);
     RingLogSlot& slot = g_slots[ticket & (kRingLogCapacity - 1)];
 
-    // Mark in-progress (odd sequence) before mutating payload
+    // Mark in-progress (odd sequence) before mutating payload; acq_rel fence prevents payload
+    // stores from reordering before the odd sequence store on weakly-ordered architectures (ARM64).
     slot.seq.store((ticket << 1) | 1ULL, std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
 
     LARGE_INTEGER qpc{};
     ::QueryPerformanceCounter(&qpc);
@@ -307,11 +333,25 @@ bool DumpToFile(const wchar_t* path, uint32_t max_retained_files) noexcept {
 
     LARGE_INTEGER freq{};
     ::QueryPerformanceFrequency(&freq);
-    const double ticks_to_ms = freq.QuadPart > 0 ? (1000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+    const uint64_t qpc_freq = freq.QuadPart > 0 ? static_cast<uint64_t>(freq.QuadPart) : 0ULL;
 
     const uint64_t end_ticket = g_write_ticket.load(std::memory_order_acquire);
     const uint64_t start_ticket = end_ticket > kRingLogCapacity ? (end_ticket - kRingLogCapacity) : 0ULL;
 
+    auto write_all = [&](const char* data, size_t len) noexcept -> bool {
+        size_t off = 0;
+        while (off < len) {
+            DWORD written = 0;
+            if (::WriteFile(h.Get(), data + off, static_cast<DWORD>(len - off), &written, nullptr) == FALSE ||
+                written == 0) {
+                return false;
+            }
+            off += static_cast<size_t>(written);
+        }
+        return true;
+    };
+
+    bool write_ok = true;
     char header[128]{};
     const int hlen = _snprintf_s(
         header,
@@ -322,15 +362,14 @@ bool DumpToFile(const wchar_t* path, uint32_t max_retained_files) noexcept {
         static_cast<unsigned long long>(start_ticket),
         static_cast<unsigned long long>(end_ticket));
     if (hlen > 0) {
-        DWORD written = 0;
-        ::WriteFile(h.Get(), header, static_cast<DWORD>(hlen), &written, nullptr);
+        write_ok = write_all(header, static_cast<size_t>(hlen));
     }
 
     uint64_t base_qpc = 0;
     bool have_base = false;
     char line[256]{};
 
-    for (uint64_t t = start_ticket; t < end_ticket; ++t) {
+    for (uint64_t t = start_ticket; t < end_ticket && write_ok; ++t) {
         RingLogEntry entry{};
         if (!TryReadSlot(t, entry)) {
             continue;
@@ -339,34 +378,44 @@ bool DumpToFile(const wchar_t* path, uint32_t max_retained_files) noexcept {
             base_qpc = entry.qpc_ticks;
             have_base = true;
         }
-        const double rel_ms = entry.qpc_ticks >= base_qpc
-            ? static_cast<double>(entry.qpc_ticks - base_qpc) * ticks_to_ms
-            : 0.0;
+        const uint64_t delta_ticks = entry.qpc_ticks >= base_qpc ? (entry.qpc_ticks - base_qpc) : 0ULL;
+        uint64_t whole_ms = 0;
+        uint64_t frac_centis = 0;
+        if (qpc_freq > 0ULL) {
+            const uint64_t secs = delta_ticks / qpc_freq;
+            const uint64_t rem  = delta_ticks % qpc_freq;
+            const uint64_t centis_rem = (rem * 100000ULL) / qpc_freq;
+            const uint64_t total_centis = secs * 100000ULL + centis_rem;
+            whole_ms    = total_centis / 100ULL;
+            frac_centis = total_centis % 100ULL;
+        }
 
         const int len = _snprintf_s(
             line,
             sizeof(line),
             _TRUNCATE,
-            "[%06llu][+%9.2fms][T:%05lu][%s][%s] %s\r\n",
+            "[%06llu][+%6llu.%02llums][T:%05lu][%s][%s] %s\r\n",
             static_cast<unsigned long long>(entry.seq),
-            rel_ms,
+            static_cast<unsigned long long>(whole_ms),
+            static_cast<unsigned long long>(frac_centis),
             static_cast<unsigned long>(entry.tid),
             LevelToTag(entry.level),
             entry.tag,
             entry.msg);
         if (len > 0) {
-            DWORD written = 0;
-            ::WriteFile(h.Get(), line, static_cast<DWORD>(len), &written, nullptr);
+            write_ok = write_all(line, static_cast<size_t>(len));
         }
     }
 
-    ::FlushFileBuffers(h.Get());
+    if (write_ok) {
+        (void)::FlushFileBuffers(h.Get());
+    }
     h.Reset();
 
-    if (max_retained_files > 0) {
+    if (write_ok && max_retained_files > 0) {
         PruneOldLogFilesStack(path, max_retained_files);
     }
-    return true;
+    return write_ok;
 }
 
 } // namespace sr::platform

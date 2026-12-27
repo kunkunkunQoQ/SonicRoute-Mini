@@ -677,7 +677,9 @@ void JsonValue::Destroy() noexcept {
 }
 
 void JsonValue::CopyFrom(const JsonValue& other) {
-    type_ = other.type_;
+    // Keep type_ == JsonType::Null until constructing heap-backed union members succeeds,
+    // so ~JsonValue() never destroys uninitialized storage if std::bad_alloc is thrown.
+    type_ = JsonType::Null;
     switch (other.type_) {
     case JsonType::Null:   break;
     case JsonType::Bool:   storage_.b = other.storage_.b; break;
@@ -686,6 +688,7 @@ void JsonValue::CopyFrom(const JsonValue& other) {
     case JsonType::Array:  std::construct_at(&storage_.arr, other.storage_.arr); break;
     case JsonType::Object: std::construct_at(&storage_.obj, other.storage_.obj); break;
     }
+    type_ = other.type_;
 }
 
 void JsonValue::MoveFrom(JsonValue&& other) noexcept {

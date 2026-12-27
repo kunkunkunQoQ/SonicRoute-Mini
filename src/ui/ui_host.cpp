@@ -14,6 +14,7 @@
 #include "sr_platform/mini_json.hpp"
 #include "sr_platform/ring_log.hpp"
 #include "sr_platform/volume_link.hpp"
+#include "sr_platform/win_raii.hpp"
 #include "views/device_volumes_panel.hpp"
 #include "views/mini_settings_panel.hpp"
 #include "views/popup_overlays.hpp"
@@ -26,11 +27,12 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
 #ifndef SR_MINI_VERSION_STRING
-#define SR_MINI_VERSION_STRING "1.0.0"
+#define SR_MINI_VERSION_STRING "1.01"
 #endif
 
 namespace sr::ui {
@@ -86,16 +88,34 @@ struct UiHost::Impl {
 
     // Context for active volume preset right-click popup
     struct PresetTarget {
-        bool                is_endpoint = false;
-        sr::audio::DataFlow flow        = sr::audio::DataFlow::Render;
-        uint32_t            pid         = 0;
+        bool                is_endpoint     = false;
+        bool                from_device_pnl = false;
+        sr::audio::DataFlow flow            = sr::audio::DataFlow::Render;
+        uint32_t            pid             = 0;
         std::wstring        endpoint_id;
     } preset_target_{};
 
+    // Hold the original process object across device changes. A missing audio
+    // session alone is not an exit (the app may just be switching outputs).
+    struct MirrorSource {
+        sr::platform::UniqueHandle process;
+        HANDLE wait = nullptr;
+        ~MirrorSource() {
+            if (wait) ::UnregisterWaitEx(wait, INVALID_HANDLE_VALUE);
+        }
+        static void CALLBACK Exited(void* context, BOOLEAN) noexcept {
+            auto* host = static_cast<Impl*>(context);
+            const auto bit = static_cast<uint32_t>(sr::audio::EventMask::MirrorState);
+            if (!host->pending_audio_events.fetch_or(bit)) {
+                if (const HWND hwnd = host->atomic_host_hwnd.load()) ::PostMessageW(hwnd, WM_APP_AUDIO_EVENT, 0, 0);
+            }
+        }
+    };
     struct ActiveUiMirror {
         uint32_t     pid       = 0;
         std::wstring endpoint_id;
         uint64_t     mirror_id = 0;
+        std::shared_ptr<MirrorSource> source;
     };
 
     std::vector<ActiveUiMirror> ui_mirrors_;
@@ -122,6 +142,7 @@ struct UiHost::Impl {
     ULONGLONG                  last_dismiss_tick_   = 0;
     uint32_t                   last_external_fg_pid = 0;
     bool                       last_any_visible     = false;
+    bool                       tray_menu_open_      = false;
     bool                       restore_device_after_reposition = false;
 
     void StopAllMirrors() noexcept {
@@ -129,14 +150,18 @@ struct UiHost::Impl {
             ui_mirrors_.clear();
             return;
         }
-        const bool had = !ui_mirrors_.empty();
         for (const auto& m : ui_mirrors_) {
             engine->StopMirror(m.mirror_id);
         }
         ui_mirrors_.clear();
-        if (had) {
-            (void)engine->RequestRefresh();
-        }
+    }
+
+    void RetireExitedMirrors() noexcept {
+        std::erase_if(ui_mirrors_, [&](const ActiveUiMirror& m) {
+            if (!m.source->process || ::WaitForSingleObject(m.source->process.Get(), 0) != WAIT_OBJECT_0) return false;
+            engine->StopMirror(m.mirror_id);
+            return true;
+        });
     }
 
     void StopMirrorFor(uint32_t pid, std::wstring_view ep_id) noexcept {
@@ -154,28 +179,41 @@ struct UiHost::Impl {
     void ToggleAppMirror(uint32_t pid, const wchar_t* ep_id) noexcept {
         if (!engine || pid == 0u || !ep_id || !*ep_id) return;
 
+        RetireExitedMirrors();
+        std::shared_ptr<MirrorSource> source;
         std::wstring target(ep_id);
         for (auto it = ui_mirrors_.begin(); it != ui_mirrors_.end(); ++it) {
+            if (it->pid == pid) source = it->source;
             if (it->pid == pid && WideEqCI(it->endpoint_id, target)) {
                 engine->StopMirror(it->mirror_id);
                 ui_mirrors_.erase(it);
-                (void)engine->RequestRefresh();
                 return;
             }
         }
 
+        if (!source) {
+            source = std::make_shared<MirrorSource>();
+            source->process.Reset(::OpenProcess(SYNCHRONIZE, FALSE, pid));
+            if (source->process) {
+                if (::WaitForSingleObject(source->process.Get(), 0) != WAIT_TIMEOUT) return;
+                (void)::RegisterWaitForSingleObject(&source->wait, source->process.Get(),
+                    &MirrorSource::Exited, this, INFINITE, WT_EXECUTEONLYONCE);
+            } else if (::GetLastError() != ERROR_ACCESS_DENIED) {
+                return;
+            }
+        }
         sr::audio::MirrorSpec spec{};
         spec.target_pid       = pid;
         spec.include_tree     = true;
         spec.target_device_id = target;
         spec.gain             = 1.0f;
         spec.muted            = false;
+        spec.avoid_native_output = true;
 
         uint64_t mirror_id = 0;
         const sr::audio::Status st = engine->StartMirror(spec, mirror_id);
         if (st == sr::audio::Status::Ok && mirror_id != 0u) {
-            ui_mirrors_.push_back(ActiveUiMirror{ pid, std::move(target), mirror_id });
-            (void)engine->RequestRefresh();
+            ui_mirrors_.push_back(ActiveUiMirror{ pid, std::move(target), mirror_id, std::move(source) });
         } else {
             ShowToast(std::wstring(sr::platform::Tr(sr::platform::StrId::ErrRouteFailed)), true);
         }
@@ -687,6 +725,7 @@ struct UiHost::Impl {
         device_panel.HidePanel();
         settings_panel.HidePanel();
         quick_panel.CancelRepositionMode();
+        quick_panel.ClearToast();
         quick_panel.HidePanel();
         tray_host.KillHostTimer(kTimerStatusToast);
 
@@ -819,7 +858,7 @@ struct UiHost::Impl {
             cmd.flow    = sr::audio::DataFlow::Render;
             cmd.pid     = pid;
             cmd.scalar  = scalar;
-            cmd.mute_op = sr::audio::MuteOp::Unchanged;
+            cmd.mute_op = sr::audio::MuteOp::Unmute;
             (void)s->engine->PostCommand(cmd);
         };
         mcb.on_set_app_route      = [](void* c, uint32_t pid, const wchar_t* ep_id, const wchar_t* key) {
@@ -848,6 +887,9 @@ struct UiHost::Impl {
             ::PostQuitMessage(0);
         };
 
+        // Keep open panels from auto-dismissing inside TrackPopupMenuEx when SetForegroundWindow
+        // moves focus to tray_host, so item 1 ("Close") accurately reflects QuickPanel state.
+        self->tray_menu_open_ = true;
         ShowTrayNativeMenu(
             self->tray_host.Hwnd(),
             pt,
@@ -857,6 +899,7 @@ struct UiHost::Impl {
             cfg,
             mcb,
             self);
+        self->tray_menu_open_ = false;
     }
 
     static void OnTrayMiddleClick(void* ctx) {
@@ -909,6 +952,10 @@ struct UiHost::Impl {
         auto* self = static_cast<Impl*>(ctx);
         const uint32_t mask = self->pending_audio_events.exchange(0u, std::memory_order_acq_rel);
         if (mask == 0u) return;
+        if (sr::audio::HasEvent(mask, sr::audio::EventMask::MirrorState) ||
+            sr::audio::HasEvent(mask, sr::audio::EventMask::SnapshotChanged)) {
+            self->RetireExitedMirrors();
+        }
 
         if (sr::audio::HasEvent(mask, sr::audio::EventMask::SnapshotChanged) ||
             sr::audio::HasEvent(mask, sr::audio::EventMask::DiagnosticsChanged)) {
@@ -1018,7 +1065,7 @@ struct UiHost::Impl {
             self->preset_popup.HidePanel();
         }
 
-        if (self->quick_panel.IsPinned() || self->quick_panel.IsRepositionMode() ||
+        if (self->tray_menu_open_ || self->quick_panel.IsPinned() || self->quick_panel.IsRepositionMode() ||
             self->settings_panel.IsRecordingHotkey() || self->settings_panel.IsInlineEditActive()) {
             return;
         }
@@ -1130,6 +1177,21 @@ struct UiHost::Impl {
         }
     }
 
+    static void OnVolumePresetClosed(void* ctx) {
+        auto* self = static_cast<Impl*>(ctx);
+        HWND restore = nullptr;
+        if (self->preset_target_.from_device_pnl && self->device_panel.IsVisible()) {
+            restore = self->device_panel.Hwnd();
+        } else if (self->quick_panel.IsVisible()) {
+            restore = self->quick_panel.Hwnd();
+        } else if (self->device_panel.IsVisible()) {
+            restore = self->device_panel.Hwnd();
+        }
+        if (restore != nullptr) {
+            ::SetForegroundWindow(restore);
+        }
+    }
+
     static void OnVolumePresetSelected(void* ctx, float scalar, bool toggle_mute) {
         auto* self = static_cast<Impl*>(ctx);
         if (self->preset_target_.is_endpoint) {
@@ -1212,15 +1274,16 @@ struct UiHost::Impl {
             auto* s   = static_cast<Impl*>(c);
             auto* gpu = s->tray_host.GpuLifecycle().Gpu();
             if (!gpu) return;
-            s->preset_target_.is_endpoint = is_master;
-            s->preset_target_.flow        = sr::audio::DataFlow::Render;
-            s->preset_target_.pid         = pid;
-            s->preset_target_.endpoint_id = ep_id ? ep_id : L"";
+            s->preset_target_.is_endpoint     = is_master;
+            s->preset_target_.from_device_pnl = false;
+            s->preset_target_.flow            = sr::audio::DataFlow::Render;
+            s->preset_target_.pid             = pid;
+            s->preset_target_.endpoint_id     = ep_id ? ep_id : L"";
             const auto cfg  = s->config->Snapshot();
             const auto pref = static_cast<BackdropPreference>(std::clamp(cfg.backdrop_mode, 0, 2));
             const ThemePalette pal = BuildThemePalette(cfg.theme_mode, cfg.accent_preset, false, 100, false);
             s->preset_popup.ShowPresets(s->hinst, s->tray_host.Hwnd(), WM_APP_CHECK_DISMISS, *gpu, pal, pref,
-                                        pt, cur_vol, cur_muted, &OnVolumePresetSelected, s, &OnPanelDeviceLost);
+                                        pt, cur_vol, cur_muted, &OnVolumePresetSelected, &OnVolumePresetClosed, s, &OnPanelDeviceLost);
         };
         qcb.on_begin_endpoint_drag = [](void* c) {
             static_cast<Impl*>(c)->linked_vol_planner_.BeginDrag();
@@ -1321,15 +1384,16 @@ struct UiHost::Impl {
             auto* s   = static_cast<Impl*>(c);
             auto* gpu = s->tray_host.GpuLifecycle().Gpu();
             if (!gpu) return;
-            s->preset_target_.is_endpoint = true;
-            s->preset_target_.flow        = flow;
-            s->preset_target_.pid         = 0;
-            s->preset_target_.endpoint_id = ep_id ? ep_id : L"";
+            s->preset_target_.is_endpoint     = true;
+            s->preset_target_.from_device_pnl = true;
+            s->preset_target_.flow            = flow;
+            s->preset_target_.pid             = 0;
+            s->preset_target_.endpoint_id     = ep_id ? ep_id : L"";
             const auto cfg  = s->config->Snapshot();
             const auto pref = static_cast<BackdropPreference>(std::clamp(cfg.backdrop_mode, 0, 2));
             const ThemePalette pal = BuildThemePalette(cfg.theme_mode, cfg.accent_preset, false, 100, false);
             s->preset_popup.ShowPresets(s->hinst, s->tray_host.Hwnd(), WM_APP_CHECK_DISMISS, *gpu, pal, pref,
-                                        pt, cur_vol, cur_muted, &OnVolumePresetSelected, s, &OnPanelDeviceLost);
+                                        pt, cur_vol, cur_muted, &OnVolumePresetSelected, &OnVolumePresetClosed, s, &OnPanelDeviceLost);
         };
         dcb.on_close_requested = [](void* c) { static_cast<Impl*>(c)->HideDevicePanel(true); };
         dcb.on_device_lost     = &OnPanelDeviceLost;
@@ -1451,6 +1515,17 @@ struct UiHost::Impl {
             }
             s->PushStateToPanels(false);
         };
+        scb.on_hotkey_recording_changed = [](void* c, bool recording) {
+            auto* s = static_cast<Impl*>(c);
+            if (recording) {
+                // Temporarily unregister the active global hotkey so pressing the current shortcut
+                // gets captured cleanly instead of toggling QuickPanel closed.
+                (void)s->tray_host.UpdateGlobalHotkey(0u, 0u);
+            } else {
+                const auto cur = s->config->Snapshot();
+                (void)s->tray_host.UpdateGlobalHotkey(cur.hotkey_mods, cur.hotkey_vk);
+            }
+        };
         scb.on_trigger_adjust_pos = [](void* c) {
             auto* s = static_cast<Impl*>(c);
             if (!s->quick_panel.IsVisible()) {
@@ -1530,6 +1605,7 @@ bool UiHost::Initialize(
     tcb.on_hotkey            = [](void* c) { static_cast<Impl*>(c)->ToggleQuickPanel(); };
     tcb.on_power_resume      = [](void* c) {
         auto* s = static_cast<Impl*>(c);
+        s->tray_host.GpuLifecycle().ResetWarpFallback();
         if (s->engine) (void)s->engine->NotifyPowerResume();
     };
     tcb.on_theme_changed     = [](void* c) {
@@ -1538,7 +1614,11 @@ bool UiHost::Initialize(
     };
     tcb.on_display_changed   = [](void* c) {
         auto* s = static_cast<Impl*>(c);
+        s->tray_host.GpuLifecycle().ResetWarpFallback();
         if (s->AnyPanelVisible()) {
+            if (s->quick_panel.IsVisible() && !s->quick_panel.IsRepositionMode()) {
+                s->quick_panel.RepositionToConfigured(s->config->Snapshot());
+            }
             s->PushStateToPanels(false);
             s->RepositionCompanions();
         }

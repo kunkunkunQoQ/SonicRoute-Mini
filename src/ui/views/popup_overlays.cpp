@@ -260,21 +260,30 @@ void ComboPopupWindow::OnMouseWheel(float /*x_dip*/, float /*y_dip*/, int delta,
 void ComboPopupWindow::OnKeyDown(WPARAM vk, LPARAM /*lparam*/) noexcept {
     if (items_.empty()) return;
     const int n = static_cast<int>(items_.size());
+    auto find_enabled = [&](int start, int dir) noexcept -> int {
+        for (int step = 0; step < n; ++step) {
+            const int cand = (start + dir * step + n * 2) % n;
+            if (!items_[static_cast<size_t>(cand)].disabled) return cand;
+        }
+        return -1;
+    };
+
     int next = focused_idx_;
     if (vk == VK_DOWN) {
-        next = (focused_idx_ < 0) ? 0 : ((focused_idx_ + 1) % n);
+        next = find_enabled((focused_idx_ < 0) ? 0 : ((focused_idx_ + 1) % n), +1);
     } else if (vk == VK_UP) {
-        next = (focused_idx_ <= 0) ? (n - 1) : (focused_idx_ - 1);
+        next = find_enabled((focused_idx_ <= 0) ? (n - 1) : (focused_idx_ - 1), -1);
     } else if (vk == VK_HOME) {
-        next = 0;
+        next = find_enabled(0, +1);
     } else if (vk == VK_END) {
-        next = n - 1;
+        next = find_enabled(n - 1, -1);
     } else if (vk == VK_PRIOR) {
-        next = std::max(0, (focused_idx_ < 0 ? 0 : focused_idx_) - 6);
+        next = find_enabled(std::max(0, (focused_idx_ < 0 ? 0 : focused_idx_) - 6), -1);
     } else if (vk == VK_NEXT) {
-        next = std::min(n - 1, (focused_idx_ < 0 ? 0 : focused_idx_) + 6);
+        next = find_enabled(std::min(n - 1, (focused_idx_ < 0 ? 0 : focused_idx_) + 6), +1);
     } else if ((vk == VK_RETURN || vk == VK_SPACE) && focused_idx_ >= 0 && focused_idx_ < n) {
         const size_t idx = static_cast<size_t>(focused_idx_);
+        if (items_[idx].disabled) return;
         const std::wstring id = items_[idx].id;
         HidePanel();
         if (on_select_) on_select_(cb_ctx_, idx, id);
@@ -283,6 +292,7 @@ void ComboPopupWindow::OnKeyDown(WPARAM vk, LPARAM /*lparam*/) noexcept {
         return;
     }
 
+    if (next < 0) return;
     focused_idx_ = next;
     hover_idx_   = next;
     EnsureItemVisible(next);
@@ -306,15 +316,19 @@ void VolumePresetPopupWindow::ShowPresets(
     float                current_scalar,
     bool                 current_muted,
     VolumePresetSelectFn on_select,
+    VolumePresetClosedFn on_closed,
     void*                cb_ctx,
     void (*on_device_lost)(void* ctx)) {
     pal_            = pal;
     current_scalar_ = current_scalar;
     current_muted_  = current_muted;
     on_select_      = on_select;
+    on_closed_      = on_closed;
     cb_ctx_         = cb_ctx;
     on_device_lost_ = on_device_lost;
     hover_idx_      = -1;
+    focused_idx_    = -1;
+    pressed_idx_    = -1;
 
     if (!EnsureCreated(hinst, tray_host_hwnd, dismiss_msg, kPresetPopupClass, gpu, pal.dark, BackdropPreference::Solid, pal.high_contrast, 100)) {
         return;
@@ -367,7 +381,7 @@ void VolumePresetPopupWindow::OnRender(PanelSurface& surf, GpuContext& gpu) noex
         hits_.Add(row, HitKind::PopupItem, static_cast<uint32_t>(i));
 
         const bool sel = !current_muted_ && (std::abs(cur_pct - kPresets[i]) <= 2);
-        const bool hov = (hover_idx_ == i);
+        const bool hov = (hover_idx_ == i || focused_idx_ == i);
         if (hov) {
             DrawRoundedSurface(surf, row, 4.0f, pal_.nav_hover);
         }
@@ -400,7 +414,7 @@ void VolumePresetPopupWindow::OnRender(PanelSurface& surf, GpuContext& gpu) noex
 
     const RectF mrow{ kMenuPad, y, w - kMenuPad * 2.0f, kMenuItemH };
     hits_.Add(mrow, HitKind::PopupItem, 4u);
-    if (hover_idx_ == 4) {
+    if (hover_idx_ == 4 || focused_idx_ == 4) {
         DrawRoundedSurface(surf, mrow, 4.0f, pal_.nav_hover);
     }
     DrawTextEllipsis(
@@ -423,6 +437,12 @@ void VolumePresetPopupWindow::OnRender(PanelSurface& surf, GpuContext& gpu) noex
 
 void VolumePresetPopupWindow::ActivateRow(int idx) noexcept {
     if (idx < 0 || idx > 4) return;
+    pressed_idx_ = -1;
+    // Restore owner foreground via on_closed_ before/around hiding so Windows does not activate
+    // an unrelated background window and trigger WA_INACTIVE auto-dismiss of QuickPanel.
+    if (on_closed_) {
+        on_closed_(cb_ctx_);
+    }
     HidePanel();
     if (on_select_) {
         static constexpr float kVals[4] = { 0.25f, 0.50f, 0.75f, 1.0f };
@@ -439,6 +459,9 @@ void VolumePresetPopupWindow::OnPointerMove(float x_dip, float y_dip, WPARAM /*k
     const int next = (h && h->kind == HitKind::PopupItem) ? static_cast<int>(h->id) : -1;
     if (next != hover_idx_) {
         hover_idx_ = next;
+        if (next >= 0) {
+            focused_idx_ = -1;
+        }
         InvalidateRender();
     }
 }
@@ -450,23 +473,39 @@ void VolumePresetPopupWindow::OnPointerLeave() noexcept {
     }
 }
 
-void VolumePresetPopupWindow::OnLButtonUp(float x_dip, float y_dip, WPARAM /*keys*/) noexcept {
+void VolumePresetPopupWindow::OnLButtonDown(float x_dip, float y_dip, WPARAM /*keys*/) noexcept {
     const HitItem* h = hits_.HitTest(x_dip, y_dip);
-    if (h && h->kind == HitKind::PopupItem) {
+    pressed_idx_ = (h && h->kind == HitKind::PopupItem) ? static_cast<int>(h->id) : -1;
+}
+
+void VolumePresetPopupWindow::OnLButtonUp(float x_dip, float y_dip, WPARAM /*keys*/) noexcept {
+    const int prev = pressed_idx_;
+    pressed_idx_ = -1;
+    const HitItem* h = hits_.HitTest(x_dip, y_dip);
+    if (h && h->kind == HitKind::PopupItem && static_cast<int>(h->id) == prev) {
         ActivateRow(static_cast<int>(h->id));
     }
 }
 
 void VolumePresetPopupWindow::OnKeyDown(WPARAM vk, LPARAM /*lparam*/) noexcept {
+    const int cur = (focused_idx_ >= 0) ? focused_idx_ : hover_idx_;
     if (vk == VK_DOWN) {
-        hover_idx_ = (hover_idx_ < 0) ? 0 : ((hover_idx_ + 1) % 5);
+        focused_idx_ = (cur < 0) ? 0 : ((cur + 1) % 5);
         InvalidateRender();
     } else if (vk == VK_UP) {
-        hover_idx_ = (hover_idx_ <= 0) ? 4 : (hover_idx_ - 1);
+        focused_idx_ = (cur <= 0) ? 4 : (cur - 1);
         InvalidateRender();
-    } else if ((vk == VK_RETURN || vk == VK_SPACE) && hover_idx_ >= 0) {
-        ActivateRow(hover_idx_);
+    } else if ((vk == VK_RETURN || vk == VK_SPACE) && cur >= 0) {
+        ActivateRow(cur);
     }
+}
+
+void VolumePresetPopupWindow::OnEscapePressed() noexcept {
+    pressed_idx_ = -1;
+    if (on_closed_) {
+        on_closed_(cb_ctx_);
+    }
+    HidePanel();
 }
 
 void VolumePresetPopupWindow::OnDeviceLostDetected() noexcept {

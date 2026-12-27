@@ -411,18 +411,18 @@ Language DetectSystemLanguage() noexcept {
     return PRIMARYLANGID(lang_id) == LANG_CHINESE ? Language::ZhCn : Language::EnUs;
 }
 
-std::atomic<uint8_t> g_active_language{static_cast<uint8_t>(Language::EnUs)};
-std::atomic<bool>    g_language_initialized{false};
+inline constexpr uint8_t kLangUninitialized = 0xFFu;
+std::atomic<uint8_t> g_active_language{kLangUninitialized};
 
 Language EnsureInitialized() noexcept {
-    if (!g_language_initialized.load(std::memory_order_acquire)) {
-        const Language detected = DetectSystemLanguage();
-        bool expected = false;
-        if (g_language_initialized.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-            g_active_language.store(static_cast<uint8_t>(detected), std::memory_order_release);
+    uint8_t cur = g_active_language.load(std::memory_order_acquire);
+    if (cur == kLangUninitialized) {
+        const uint8_t detected = static_cast<uint8_t>(DetectSystemLanguage());
+        if (g_active_language.compare_exchange_strong(cur, detected, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            cur = detected;
         }
     }
-    return static_cast<Language>(g_active_language.load(std::memory_order_acquire));
+    return static_cast<Language>(cur);
 }
 
 } // namespace
@@ -444,7 +444,6 @@ Language SetLanguage(std::string_view lang) noexcept {
     }
 
     g_active_language.store(static_cast<uint8_t>(resolved), std::memory_order_release);
-    g_language_initialized.store(true, std::memory_order_release);
     return resolved;
 }
 

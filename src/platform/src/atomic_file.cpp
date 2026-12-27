@@ -7,9 +7,27 @@ namespace sr::platform {
 namespace {
 
 bool IsRetryableReplaceError(DWORD err) noexcept {
-    return err == ERROR_SHARING_VIOLATION          // 32
-        || err == ERROR_LOCK_VIOLATION             // 33
-        || err == ERROR_UNABLE_TO_REMOVE_REPLACED; // 1175
+    return err == ERROR_SHARING_VIOLATION           // 32
+        || err == ERROR_LOCK_VIOLATION              // 33
+        || err == ERROR_UNABLE_TO_REMOVE_REPLACED   // 1175
+        || err == ERROR_UNABLE_TO_MOVE_REPLACEMENT  // 1176
+        || err == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2; // 1177
+}
+
+DWORD QueryFileAttrsNoThrow(std::wstring_view path) noexcept {
+    if (path.empty()) return INVALID_FILE_ATTRIBUTES;
+    if (path.size() < MAX_PATH) {
+        wchar_t buf[MAX_PATH]{};
+        wmemcpy(buf, path.data(), path.size());
+        buf[path.size()] = L'\0';
+        return ::GetFileAttributesW(buf);
+    }
+    try {
+        std::wstring owned(path);
+        return ::GetFileAttributesW(owned.c_str());
+    } catch (...) {
+        return INVALID_FILE_ATTRIBUTES;
+    }
 }
 
 std::wstring ParentDirectoryOf(std::wstring_view path) {
@@ -19,6 +37,10 @@ std::wstring ParentDirectoryOf(std::wstring_view path) {
     }
     if (slash == 2 && path[1] == L':') {
         return std::wstring(path.substr(0, 3)); // Keep drive root "C:\"
+    }
+    if (slash == 6 && path.size() >= 7 && path[0] == L'\\' && path[1] == L'\\'
+        && path[2] == L'?' && path[3] == L'\\' && path[5] == L':') {
+        return std::wstring(path.substr(0, 7)); // Keep extended drive root "\\?\C:\"
     }
     return std::wstring(path.substr(0, slash));
 }
@@ -55,16 +77,12 @@ std::wstring MakeUniqueSibling(std::wstring_view target, DWORD pid, int64_t qpc,
 } // namespace
 
 bool FileExists(std::wstring_view path) noexcept {
-    if (path.empty()) return false;
-    std::wstring owned(path);
-    const DWORD attrs = ::GetFileAttributesW(owned.c_str());
+    const DWORD attrs = QueryFileAttrsNoThrow(path);
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
 bool DirectoryExists(std::wstring_view path) noexcept {
-    if (path.empty()) return false;
-    std::wstring owned(path);
-    const DWORD attrs = ::GetFileAttributesW(owned.c_str());
+    const DWORD attrs = QueryFileAttrsNoThrow(path);
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
@@ -79,7 +97,11 @@ bool EnsureDirectoryExists(std::wstring_view dir_path, DWORD* out_win32_error) {
     for (wchar_t& ch : norm) {
         if (ch == L'/') ch = L'\\';
     }
-    while (norm.size() > 3 && norm.back() == L'\\') {
+    const size_t min_root_len = (norm.size() >= 7 && norm[0] == L'\\' && norm[1] == L'\\'
+                              && norm[2] == L'?' && norm[3] == L'\\' && norm[5] == L':' && norm[6] == L'\\')
+        ? 7u
+        : 3u;
+    while (norm.size() > min_root_len && norm.back() == L'\\') {
         norm.pop_back();
     }
 
@@ -87,13 +109,28 @@ bool EnsureDirectoryExists(std::wstring_view dir_path, DWORD* out_win32_error) {
         return true;
     }
 
-    // Determine starting scan offset past drive prefix ("C:\") or UNC ("\\server\share\")
+    // Determine starting scan offset past drive prefix ("C:\"), extended drive ("\\?\C:\"),
+    // extended UNC ("\\?\UNC\server\share\"), or UNC ("\\server\share\")
     size_t start_pos = 0;
     if (norm.size() >= 3 && norm[1] == L':' && norm[2] == L'\\') {
         start_pos = 3;
     } else if (norm.size() >= 2 && norm[0] == L'\\' && norm[1] == L'\\') {
-        // Extended-length "\\?\C:\" or UNC "\\server\share\"
-        if (norm.size() >= 7 && norm[2] == L'?' && norm[3] == L'\\' && norm[5] == L':' && norm[6] == L'\\') {
+        if (norm.size() >= 8 && norm[2] == L'?' && norm[3] == L'\\'
+            && (norm[4] == L'U' || norm[4] == L'u')
+            && (norm[5] == L'N' || norm[5] == L'n')
+            && (norm[6] == L'C' || norm[6] == L'c')
+            && norm[7] == L'\\') {
+            const size_t srv_end = norm.find(L'\\', 8);
+            if (srv_end == std::wstring::npos) {
+                if (out_win32_error) *out_win32_error = ERROR_BAD_PATHNAME;
+                return false;
+            }
+            const size_t share_end = norm.find(L'\\', srv_end + 1);
+            if (share_end == std::wstring::npos) {
+                return DirectoryExists(norm);
+            }
+            start_pos = share_end + 1;
+        } else if (norm.size() >= 7 && norm[2] == L'?' && norm[3] == L'\\' && norm[5] == L':' && norm[6] == L'\\') {
             start_pos = 7;
         } else {
             const size_t srv_end = norm.find(L'\\', 2);

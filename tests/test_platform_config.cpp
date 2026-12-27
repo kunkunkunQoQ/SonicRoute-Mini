@@ -1013,6 +1013,46 @@ SR_TEST(VolumeLink, RelativeDragMuteAndOfflinePeerParity) {
     const std::vector<std::wstring> single_sel = { L"{out-a}" };
     planner.PlanEndpointWrite(single_sel, L"{out-a}", eps, 40, LinkedMuteOp::Unchanged, false, acts);
     SR_REQUIRE(acts.size() == 1u);
+
+    // 5. Missing or offline source must NEVER fabricate src_before_pct = 0 and blast online peers upward
+    planner.PlanEndpointWrite(selection, L"{out-off}", eps, 80, LinkedMuteOp::Unchanged, false, acts);
+    SR_REQUIRE(acts.size() == 1u);
+    SR_EXPECT_EQ(acts[0].id, std::wstring(L"{out-off}"));
+    SR_EXPECT_EQ(acts[0].target_pct, 80);
+
+    const std::vector<std::wstring> missing_sel = { L"{out-missing}", L"{out-a}", L"{out-b}" };
+    planner.PlanEndpointWrite(missing_sel, L"{out-missing}", eps, 75, LinkedMuteOp::Unchanged, false, acts);
+    SR_REQUIRE(acts.size() == 1u);
+
+    // 6. Duplicate peer IDs in unsanitized selection must not emit duplicate peer writes
+    // (eps[0] is at 60, eps[1] is at 40 -> target 50 applies -10 delta once to {out-b})
+    const std::vector<std::wstring> dup_sel = { L"{out-a}", L"{out-b}", L"{OUT-B}" };
+    planner.PlanEndpointWrite(dup_sel, L"{out-a}", eps, 50, LinkedMuteOp::Unchanged, false, acts);
+    SR_REQUIRE(acts.size() == 2u);
+    SR_EXPECT_EQ(acts[0].id, std::wstring(L"{out-a}"));
+    SR_EXPECT_EQ(acts[1].id, std::wstring(L"{out-b}"));
+    SR_EXPECT_EQ(acts[1].target_pct, 30);
+}
+
+SR_TEST(SingleInstance, RejectsOversizedOrInvalidReplyPipe) {
+    // Oversized >64 KiB reply must be rejected rather than truncated mid-JSON
+    const std::string huge(70000u, 'a');
+    SR_EXPECT_FALSE(WriteIpcReply(L"\\\\.\\pipe\\SonicRouteMini_Reply_1_1", huge));
+    // Path traversal / foreign pipe prefix must be rejected
+    SR_EXPECT_FALSE(WriteIpcReply(L"\\\\.\\pipe\\OtherPipe_1", "{}"));
+    SR_EXPECT_FALSE(WriteIpcReply(L"\\\\.\\pipe\\SonicRouteMini_Reply_..\\evil", "{}"));
+}
+
+SR_TEST(RingLog, BoundedMaxLengthEntrySafeCopy) {
+    ClearRingLog();
+    const std::string long_tag(64u, 'T');
+    const std::string long_msg(300u, 'M');
+    Log(LogLevel::Warn, long_tag.c_str(), long_msg.c_str());
+
+    RingLogEntry entry{};
+    SR_REQUIRE_EQ(CopyRingLogEntries(&entry, 1u), 1u);
+    SR_EXPECT_EQ(std::strlen(entry.tag), 14u); // RingLogSlot::tag[15] -> 14 chars + NUL
+    SR_EXPECT_EQ(std::strlen(entry.msg), 155u); // RingLogSlot::msg[156] -> 155 chars + NUL
 }
 
 } // namespace

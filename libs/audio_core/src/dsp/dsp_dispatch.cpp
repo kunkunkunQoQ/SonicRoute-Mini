@@ -34,7 +34,8 @@ constexpr uint32_t kCapNeonBit = 1u << 3;
 std::atomic<uint32_t> g_caps_bits{0u};
 
 uint32_t ProbeCapsOnce() noexcept {
-    uint32_t cached = g_caps_bits.load(std::memory_order_acquire);
+    // Pure scalar bitmask with no dependent pointer reads: relaxed load avoids ARM64 ldar on every DSP call.
+    uint32_t cached = g_caps_bits.load(std::memory_order_relaxed);
     if ((cached & kCapInitBit) != 0u) {
         return cached;
     }
@@ -62,12 +63,12 @@ uint32_t ProbeCapsOnce() noexcept {
             const bool ymm_os_enabled   = (xcr0 & 0x6ULL) == 0x6ULL;
             if (ymm_os_enabled && max_leaf >= 7) {
                 __cpuidex(info, 7, 0);
+                // MSVC /arch:AVX2 contract allows emitting AVX2 + FMA3 + BMI1 + BMI2 instructions.
+                const bool has_bmi1 = (info[1] & (1 << 3)) != 0;
                 const bool has_avx2 = (info[1] & (1 << 5)) != 0;
-                if (has_avx2) {
-                    bits |= kCapAvx2Bit;
-                    if (has_fma_bit) {
-                        bits |= kCapFmaBit;
-                    }
+                const bool has_bmi2 = (info[1] & (1 << 8)) != 0;
+                if (has_avx2 && has_fma_bit && has_bmi1 && has_bmi2) {
+                    bits |= kCapAvx2Bit | kCapFmaBit;
                 }
             }
         }
@@ -76,7 +77,7 @@ uint32_t ProbeCapsOnce() noexcept {
     bits |= kCapNeonBit;
 #endif
 
-    g_caps_bits.store(bits, std::memory_order_release);
+    g_caps_bits.store(bits, std::memory_order_relaxed);
     return bits;
 }
 

@@ -21,7 +21,33 @@ enum class PreferredAppMode : int {
 };
 
 using SetPreferredAppModeFn = PreferredAppMode(WINAPI*)(PreferredAppMode mode);
+using AllowDarkModeForAppFn = BOOL(WINAPI*)(BOOL allow);
 using FlushMenuThemesFn     = void(WINAPI*)();
+
+uint32_t QueryWindowsBuildNumberCached() noexcept {
+    static uint32_t s_build = 0u;
+    if (s_build != 0u) return s_build;
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOEXW*);
+    if (HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll")) {
+        if (auto fn = reinterpret_cast<RtlGetVersionFn>(::GetProcAddress(ntdll, "RtlGetVersion"))) {
+            OSVERSIONINFOEXW osvi{};
+            osvi.dwOSVersionInfoSize = sizeof(osvi);
+            if (fn(&osvi) == 0 && osvi.dwBuildNumber > 0) {
+                s_build = osvi.dwBuildNumber;
+                return s_build;
+            }
+        }
+    }
+    s_build = 19041u;
+    return s_build;
+}
+
+bool QueryHighContrastEnabled() noexcept {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    return ::SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) != FALSE
+        && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+}
 
 bool QuerySystemAppsDarkRegistry() noexcept {
     sr::platform::UniqueRegKey key;
@@ -31,9 +57,9 @@ bool QuerySystemAppsDarkRegistry() noexcept {
             0,
             KEY_QUERY_VALUE,
             key.Put()) != ERROR_SUCCESS) {
-        return true;
+        return false;
     }
-    DWORD val  = 0;
+    DWORD val  = 1;
     DWORD type = 0;
     DWORD size = sizeof(val);
     if (::RegQueryValueExW(
@@ -46,38 +72,61 @@ bool QuerySystemAppsDarkRegistry() noexcept {
         type == REG_DWORD) {
         return val == 0;
     }
-    return true;
+    return false;
 }
 
 void ApplyNativeDarkMenuTheme(int theme_mode) noexcept {
-    static bool                  s_resolved    = false;
-    static SetPreferredAppModeFn s_set_mode    = nullptr;
-    static FlushMenuThemesFn     s_flush_theme = nullptr;
+    static bool                  s_resolved     = false;
+    static uint32_t              s_build        = 0u;
+    static FARPROC               s_ord135       = nullptr;
+    static FlushMenuThemesFn     s_flush_theme  = nullptr;
+    static int                   s_last_applied = -1;
 
     if (!s_resolved) {
         s_resolved = true;
+        s_build    = QueryWindowsBuildNumberCached();
         HMODULE ux = ::GetModuleHandleW(L"uxtheme.dll");
         if (ux == nullptr) {
             ux = ::LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         }
         if (ux != nullptr) {
-            s_set_mode    = reinterpret_cast<SetPreferredAppModeFn>(::GetProcAddress(ux, MAKEINTRESOURCEA(135)));
+            s_ord135      = ::GetProcAddress(ux, MAKEINTRESOURCEA(135));
             s_flush_theme = reinterpret_cast<FlushMenuThemesFn>(::GetProcAddress(ux, MAKEINTRESOURCEA(136)));
         }
     }
 
-    if (s_set_mode != nullptr) {
+    if (s_ord135 == nullptr) {
+        return;
+    }
+
+    const bool high_contrast = QueryHighContrastEnabled();
+    if (s_build >= 18362u) {
         PreferredAppMode mode = PreferredAppMode::AllowDark;
-        if (theme_mode == 2) {
+        if (high_contrast) {
+            mode = PreferredAppMode::Default;
+        } else if (theme_mode == 2) {
             mode = PreferredAppMode::ForceDark;
         } else if (theme_mode == 1) {
             mode = PreferredAppMode::ForceLight;
         } else {
-            mode = QuerySystemAppsDarkRegistry() ? PreferredAppMode::ForceDark : PreferredAppMode::AllowDark;
+            mode = QuerySystemAppsDarkRegistry() ? PreferredAppMode::ForceDark : PreferredAppMode::ForceLight;
         }
-        (void)s_set_mode(mode);
-        if (s_flush_theme != nullptr) {
-            s_flush_theme();
+        if (static_cast<int>(mode) != s_last_applied) {
+            s_last_applied = static_cast<int>(mode);
+            (void)reinterpret_cast<SetPreferredAppModeFn>(s_ord135)(mode);
+            if (s_flush_theme != nullptr) {
+                s_flush_theme();
+            }
+        }
+    } else if (s_build >= 17763u) {
+        // Win10 1809 (build 17763): ordinal 135 is AllowDarkModeForApp(BOOL), not SetPreferredAppMode!
+        const BOOL allow = (!high_contrast && (theme_mode == 2 || (theme_mode == 0 && QuerySystemAppsDarkRegistry()))) ? TRUE : FALSE;
+        if (static_cast<int>(allow) != s_last_applied) {
+            s_last_applied = static_cast<int>(allow);
+            (void)reinterpret_cast<AllowDarkModeForAppFn>(s_ord135)(allow);
+            if (s_flush_theme != nullptr) {
+                s_flush_theme();
+            }
         }
     }
 }
@@ -186,7 +235,7 @@ void AppendSeparator(HMENU menu) {
     ::InsertMenuItemW(menu, ::GetMenuItemCount(menu), TRUE, &mii);
 }
 
-void AppendSubmenu(HMENU menu, HMENU sub, std::wstring_view text, UINT state = MFS_ENABLED) {
+bool AppendSubmenu(HMENU menu, HMENU sub, std::wstring_view text, UINT state = MFS_ENABLED) {
     std::wstring escaped = EscapeMenuMnemonics(text);
     MENUITEMINFOW mii{};
     mii.cbSize     = sizeof(mii);
@@ -194,7 +243,7 @@ void AppendSubmenu(HMENU menu, HMENU sub, std::wstring_view text, UINT state = M
     mii.hSubMenu   = sub;
     mii.fState     = state;
     mii.dwTypeData = escaped.data();
-    ::InsertMenuItemW(menu, ::GetMenuItemCount(menu), TRUE, &mii);
+    return ::InsertMenuItemW(menu, ::GetMenuItemCount(menu), TRUE, &mii) != FALSE;
 }
 
 } // namespace
@@ -245,14 +294,14 @@ void ShowTrayNativeMenu(
     // 3. Active / Current App submenu
     const sr::audio::AppAudioInfo* active_app = PickActiveApp(snap, preferred_fg_pid);
     if (active_app != nullptr) {
-        HMENU app_sub = ::CreatePopupMenu();
-        if (app_sub != nullptr) {
+        MenuHandleGuard app_sub{ ::CreatePopupMenu() };
+        if (app_sub.h != nullptr) {
             AppendTextItem(
-                app_sub,
+                app_sub.h,
                 kCmdAppMuteToggle,
                 active_app->render_muted ? Tr(StrId::Unmute) : Tr(StrId::Mute),
                 active_app->render_muted ? (MFS_ENABLED | MFS_CHECKED) : MFS_ENABLED);
-            AppendSeparator(app_sub);
+            AppendSeparator(app_sub.h);
 
             const int cur_pct = static_cast<int>(std::lround(active_app->render_volume * 100.0f));
             const int presets[4] = { 25, 50, 75, 100 };
@@ -261,13 +310,13 @@ void ShowTrayNativeMenu(
                 wchar_t buf[16]{};
                 ::swprintf_s(buf, L"%d%%", presets[i]);
                 const UINT st = (std::abs(cur_pct - presets[i]) <= 2) ? (MFS_ENABLED | MFS_CHECKED) : MFS_ENABLED;
-                AppendTextItem(app_sub, preset_ids[i], buf, st);
+                AppendTextItem(app_sub.h, preset_ids[i], buf, st);
             }
 
-            AppendSeparator(app_sub);
+            AppendSeparator(app_sub.h);
             const bool follow_sys = active_app->routed_render_id.empty();
             AppendTextItem(
-                app_sub,
+                app_sub.h,
                 kCmdAppRouteFollowSys,
                 Tr(StrId::FollowSystemDefault),
                 follow_sys ? (MFS_ENABLED | MFS_CHECKED) : MFS_ENABLED);
@@ -276,7 +325,7 @@ void ShowTrayNativeMenu(
                 const auto* ep = visible_outputs[i];
                 const bool routed = !follow_sys && WideEqualsCI(active_app->routed_render_id, ep->id);
                 AppendTextItem(
-                    app_sub,
+                    app_sub.h,
                     kCmdAppRouteBase + static_cast<UINT>(i),
                     ResolveDeviceLabel(cfg, *ep),
                     routed ? (MFS_ENABLED | MFS_CHECKED) : MFS_ENABLED);
@@ -290,28 +339,32 @@ void ShowTrayNativeMenu(
             wchar_t pct_buf[24]{};
             ::swprintf_s(pct_buf, L" (%d%%)", cur_pct);
             title.append(pct_buf);
-            AppendSubmenu(root.h, app_sub, title);
+            if (AppendSubmenu(root.h, app_sub.h, title)) {
+                app_sub.h = nullptr; // Ownership transferred to root.h
+            }
         }
     }
 
     // 4. System Output submenu
     {
-        HMENU out_sub = ::CreatePopupMenu();
-        if (out_sub != nullptr) {
+        MenuHandleGuard out_sub{ ::CreatePopupMenu() };
+        if (out_sub.h != nullptr) {
             if (visible_outputs.empty()) {
-                AppendTextItem(out_sub, 0, Tr(StrId::NoDevicesAvailable), MFS_DISABLED);
+                AppendTextItem(out_sub.h, 0, Tr(StrId::NoDevicesAvailable), MFS_DISABLED);
             } else {
                 for (size_t i = 0; i < visible_outputs.size() && i < 64; ++i) {
                     const auto* ep = visible_outputs[i];
                     const bool is_def = (snap != nullptr && WideEqualsCI(snap->default_render_id, ep->id));
                     AppendTextItem(
-                        out_sub,
+                        out_sub.h,
                         kCmdSysOutputBase + static_cast<UINT>(i),
                         ResolveDeviceLabel(cfg, *ep),
                         is_def ? (MFS_ENABLED | MFS_CHECKED) : MFS_ENABLED);
                 }
             }
-            AppendSubmenu(root.h, out_sub, Tr(StrId::TrayMenuOutputDevices));
+            if (AppendSubmenu(root.h, out_sub.h, Tr(StrId::TrayMenuOutputDevices))) {
+                out_sub.h = nullptr; // Ownership transferred to root.h
+            }
         }
     }
 
@@ -338,9 +391,10 @@ void ShowTrayNativeMenu(
     AppendTextItem(root.h, kCmdExit, Tr(StrId::TrayMenuExit));
 
     ::SetForegroundWindow(owner_hwnd);
+    const UINT align_h = ::GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0 ? TPM_RIGHTALIGN : TPM_LEFTALIGN;
     const UINT cmd = static_cast<UINT>(::TrackPopupMenuEx(
         root.h,
-        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | align_h | TPM_BOTTOMALIGN,
         anchor_pt.x,
         anchor_pt.y,
         owner_hwnd,

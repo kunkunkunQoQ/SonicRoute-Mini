@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -146,7 +147,7 @@ inline void CheckNear(const char* file, int line, const char* ea, const char* eb
     }
 }
 
-inline int RunAllTests(int argc, char** argv) {
+inline int RunAllTests(int argc, char** argv, void (*after_each_test)() = nullptr) {
     std::string_view filter;
     bool list_only = false;
     for (int i = 1; i < argc; ++i) {
@@ -184,8 +185,13 @@ inline int RunAllTests(int argc, char** argv) {
             tc.fn();
         } catch (const RequireAbort&) {
             // Failure already recorded
+        } catch (const std::exception& e) {
+            RecordFailure(__FILE__, __LINE__, "uncaught std::exception", e.what() ? e.what() : "");
         } catch (...) {
             RecordFailure(__FILE__, __LINE__, "uncaught exception");
+        }
+        if (after_each_test) {
+            after_each_test();
         }
         const std::clock_t t1 = std::clock();
         const double ms = (static_cast<double>(t1 - t0) * 1000.0) / static_cast<double>(CLOCKS_PER_SEC);

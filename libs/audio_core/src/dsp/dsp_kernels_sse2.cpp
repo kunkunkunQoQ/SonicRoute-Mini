@@ -95,6 +95,11 @@ void ApplyGainSoftLimitSse2(const float* src, float* dst, uint32_t count, float 
         const __m128 abs_v    = _mm_and_ps(v, v_abs_mask);
         const __m128 mask_lin = _mm_cmple_ps(abs_v, v_knee);
 
+        if (_mm_movemask_ps(mask_lin) == 0xF) {
+            _mm_storeu_ps(dst + i, v);
+            continue;
+        }
+
         const __m128 c_abs    = _mm_min_ps(abs_v, v_max_abs);
         const __m128 u        = _mm_mul_ps(_mm_max_ps(_mm_sub_ps(c_abs, v_knee), v_zero), v_inv_head);
         const __m128 denom    = _mm_sqrt_ps(_mm_add_ps(v_one, _mm_mul_ps(u, u)));
@@ -162,6 +167,22 @@ void FloatToPcm16Sse2(const float* src, int16_t* dst, uint32_t count) noexcept {
 
 void StereoToSurroundSse2(const float* stereo_src, float* dst, uint32_t frame_count, uint32_t out_channels) noexcept {
     if (!stereo_src || !dst || frame_count == 0u || out_channels == 0u) {
+        return;
+    }
+
+    if (out_channels == 1u) {
+        const __m128 v_half = _mm_set1_ps(0.5f);
+        uint32_t i          = 0;
+        for (; i + 4u <= frame_count; i += 4u) {
+            const __m128 s0 = _mm_loadu_ps(stereo_src + static_cast<size_t>(i) * 2u);
+            const __m128 s1 = _mm_loadu_ps(stereo_src + static_cast<size_t>(i) * 2u + 4u);
+            const __m128 L  = _mm_shuffle_ps(s0, s1, _MM_SHUFFLE(2, 0, 2, 0));
+            const __m128 R  = _mm_shuffle_ps(s0, s1, _MM_SHUFFLE(3, 1, 3, 1));
+            _mm_storeu_ps(dst + i, _mm_mul_ps(_mm_add_ps(L, R), v_half));
+        }
+        if (i < frame_count) {
+            StereoToSurroundScalar(stereo_src + static_cast<size_t>(i) * 2u, dst + i, frame_count - i, 1u);
+        }
         return;
     }
 

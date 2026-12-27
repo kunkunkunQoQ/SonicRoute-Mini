@@ -98,6 +98,12 @@ void ApplyGainSoftLimitAvx2(const float* src, float* dst, uint32_t count, float 
         const __m256 abs_v    = _mm256_and_ps(v, v_abs_mask);
         const __m256 mask_lin = _mm256_cmp_ps(abs_v, v_knee, _CMP_LE_OQ);
 
+        // Bit-exact fast path: skip expensive sqrt + div when all 8 lanes are below soft-limit knee (<= 0.75).
+        if (_mm256_movemask_ps(mask_lin) == 0xFF) {
+            _mm256_storeu_ps(dst + i, v);
+            continue;
+        }
+
         const __m256 c_abs    = _mm256_min_ps(abs_v, v_max_abs);
         const __m256 u        = _mm256_mul_ps(_mm256_max_ps(_mm256_sub_ps(c_abs, v_knee), v_zero), v_inv_head);
         const __m256 denom    = _mm256_sqrt_ps(_mm256_add_ps(v_one, _mm256_mul_ps(u, u)));
@@ -176,6 +182,23 @@ void StereoToSurroundAvx2(const float* stereo_src, float* dst, uint32_t frame_co
         return;
     }
 
+    if (out_channels == 1u) {
+        const __m256 v_half = _mm256_set1_ps(0.5f);
+        uint32_t i          = 0;
+        for (; i + 8u <= frame_count; i += 8u) {
+            // Load 8 stereo frames (16 floats): [L0 R0 L1 R1 L2 R2 L3 R3] and [L4 R4 L5 R5 L6 R6 L7 R7]
+            const __m256 s0    = _mm256_loadu_ps(stereo_src + static_cast<size_t>(i) * 2u);
+            const __m256 s1    = _mm256_loadu_ps(stereo_src + static_cast<size_t>(i) * 2u + 8u);
+            const __m256 hsum  = _mm256_hadd_ps(s0, s1); // [L0+R0, L1+R1, L4+R4, L5+R5 | L2+R2, L3+R3, L6+R6, L7+R7]
+            const __m256 order = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(hsum), _MM_SHUFFLE(3, 1, 2, 0)));
+            _mm256_storeu_ps(dst + i, _mm256_mul_ps(order, v_half));
+        }
+        if (i < frame_count) {
+            StereoToSurroundScalar(stereo_src + static_cast<size_t>(i) * 2u, dst + i, frame_count - i, 1u);
+        }
+        return;
+    }
+
     if (out_channels == 4u) {
         const __m128 zero128 = _mm_setzero_ps();
         uint32_t i           = 0;
@@ -241,6 +264,98 @@ void StereoToSurroundAvx2(const float* stereo_src, float* dst, uint32_t frame_co
     StereoToSurroundScalar(stereo_src, dst, frame_count, out_channels);
 }
 
+// AVX2+FMA polyphase stereo FIR resampler with linear inter-phase interpolation and 2 accumulators.
+void ResampleStereoBlockAvx2(
+    const float* coeffs,
+    uint32_t     taps,
+    uint32_t     num_phases,
+    const float* input,
+    double       phase_pos,
+    double       step,
+    float*       out_stereo,
+    uint32_t     n_out) noexcept
+{
+    const double d_phases = static_cast<double>(num_phases);
+
+    for (uint32_t i = 0; i < n_out; ++i) {
+        const double pos    = phase_pos + static_cast<double>(i) * step;
+        const uint32_t base = static_cast<uint32_t>(pos);
+        const double frac   = pos - static_cast<double>(base);
+        const double scaled = frac * d_phases;
+        uint32_t phase      = static_cast<uint32_t>(scaled);
+        float alpha         = static_cast<float>(scaled - static_cast<double>(phase));
+        if (phase >= num_phases) {
+            phase = num_phases - 1u;
+            alpha = 1.0f;
+        }
+
+        const float* const c0 = coeffs + static_cast<size_t>(phase) * taps;
+        const float* const c1 = coeffs + static_cast<size_t>(phase + 1u) * taps;
+        const float* const h  = input + static_cast<size_t>(base) * 2u;
+
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        uint32_t k  = 0u;
+
+        if (alpha == 0.0f) {
+            for (; k + 8u <= taps; k += 8u) {
+                const __m128 ca    = _mm_load_ps(c0 + k);
+                const __m128 cb    = _mm_load_ps(c0 + k + 4u);
+                const __m256 cdup0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_unpacklo_ps(ca, ca)),
+                                                          _mm_unpackhi_ps(ca, ca), 1);
+                const __m256 cdup1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_unpacklo_ps(cb, cb)),
+                                                          _mm_unpackhi_ps(cb, cb), 1);
+                const __m256 hv0   = _mm256_loadu_ps(h + static_cast<size_t>(k) * 2u);
+                const __m256 hv1   = _mm256_loadu_ps(h + static_cast<size_t>(k) * 2u + 8u);
+                acc0               = _mm256_fmadd_ps(cdup0, hv0, acc0);
+                acc1               = _mm256_fmadd_ps(cdup1, hv1, acc1);
+            }
+            for (; k + 4u <= taps; k += 4u) {
+                const __m128 ca    = _mm_load_ps(c0 + k);
+                const __m256 cdup0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_unpacklo_ps(ca, ca)),
+                                                          _mm_unpackhi_ps(ca, ca), 1);
+                const __m256 hv0   = _mm256_loadu_ps(h + static_cast<size_t>(k) * 2u);
+                acc0               = _mm256_fmadd_ps(cdup0, hv0, acc0);
+            }
+        } else {
+            const __m128 v_alpha = _mm_set1_ps(alpha);
+            for (; k + 8u <= taps; k += 8u) {
+                const __m128 ca0   = _mm_load_ps(c0 + k);
+                const __m128 ca1   = _mm_load_ps(c1 + k);
+                const __m128 ca    = _mm_fmadd_ps(v_alpha, _mm_sub_ps(ca1, ca0), ca0);
+
+                const __m128 cb0   = _mm_load_ps(c0 + k + 4u);
+                const __m128 cb1   = _mm_load_ps(c1 + k + 4u);
+                const __m128 cb    = _mm_fmadd_ps(v_alpha, _mm_sub_ps(cb1, cb0), cb0);
+
+                const __m256 cdup0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_unpacklo_ps(ca, ca)),
+                                                          _mm_unpackhi_ps(ca, ca), 1);
+                const __m256 cdup1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_unpacklo_ps(cb, cb)),
+                                                          _mm_unpackhi_ps(cb, cb), 1);
+                const __m256 hv0   = _mm256_loadu_ps(h + static_cast<size_t>(k) * 2u);
+                const __m256 hv1   = _mm256_loadu_ps(h + static_cast<size_t>(k) * 2u + 8u);
+                acc0               = _mm256_fmadd_ps(cdup0, hv0, acc0);
+                acc1               = _mm256_fmadd_ps(cdup1, hv1, acc1);
+            }
+            for (; k + 4u <= taps; k += 4u) {
+                const __m128 ca0   = _mm_load_ps(c0 + k);
+                const __m128 ca1   = _mm_load_ps(c1 + k);
+                const __m128 ca    = _mm_fmadd_ps(v_alpha, _mm_sub_ps(ca1, ca0), ca0);
+                const __m256 cdup0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_unpacklo_ps(ca, ca)),
+                                                          _mm_unpackhi_ps(ca, ca), 1);
+                const __m256 hv0   = _mm256_loadu_ps(h + static_cast<size_t>(k) * 2u);
+                acc0               = _mm256_fmadd_ps(cdup0, hv0, acc0);
+            }
+        }
+
+        const __m256 sum8  = _mm256_add_ps(acc0, acc1);
+        const __m128 sum4  = _mm_add_ps(_mm256_castps256_ps128(sum8), _mm256_extractf128_ps(sum8, 1));
+        const __m128 pair  = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+        out_stereo[static_cast<size_t>(i) * 2u]      = _mm_cvtss_f32(pair);
+        out_stereo[static_cast<size_t>(i) * 2u + 1u] = _mm_cvtss_f32(_mm_shuffle_ps(pair, pair, 1));
+    }
+}
+
 #else
 
 void SanitizeFloatAvx2(const float* src, float* dst, uint32_t count) noexcept {
@@ -258,6 +373,8 @@ void FloatToPcm16Avx2(const float* src, int16_t* dst, uint32_t count) noexcept {
 void StereoToSurroundAvx2(const float* stereo_src, float* dst, uint32_t frame_count, uint32_t out_channels) noexcept {
     StereoToSurroundSse2(stereo_src, dst, frame_count, out_channels);
 }
+void ResampleStereoBlockAvx2(
+    const float*, uint32_t, uint32_t, const float*, double, double, float*, uint32_t) noexcept {}
 
 #endif
 

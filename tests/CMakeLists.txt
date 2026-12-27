@@ -3,6 +3,7 @@ add_executable(sr_tests
     "${CMAKE_CURRENT_SOURCE_DIR}/rt_alloc_hook.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_dsp_parity.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_ring_and_rt.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_mirror_hotplug.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_audio_control.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/test_capi_c11.c"
 )

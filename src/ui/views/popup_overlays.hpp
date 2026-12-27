@@ -72,6 +72,7 @@ private:
 };
 
 using VolumePresetSelectFn = void (*)(void* ctx, float scalar, bool toggle_mute);
+using VolumePresetClosedFn = void (*)(void* ctx);
 
 // Verbatim PopupMenuWindow.cs right-click preset menu: 25% / 50% / 75% / 100%, r=6 outer, 30 DIP rows,
 // NavHover highlight, trailing 12x12 Check icon, keyboard Up/Down/Enter/Esc.
@@ -91,6 +92,7 @@ public:
         float                current_scalar,
         bool                 current_muted,
         VolumePresetSelectFn on_select,
+        VolumePresetClosedFn on_closed,
         void*                cb_ctx,
         void (*on_device_lost)(void* ctx));
 
@@ -100,9 +102,10 @@ protected:
     void OnRender(PanelSurface& surf, GpuContext& gpu) noexcept override;
     void OnPointerMove(float x_dip, float y_dip, WPARAM keys) noexcept override;
     void OnPointerLeave() noexcept override;
+    void OnLButtonDown(float x_dip, float y_dip, WPARAM keys) noexcept override;
     void OnLButtonUp(float x_dip, float y_dip, WPARAM keys) noexcept override;
     void OnKeyDown(WPARAM vk, LPARAM lparam) noexcept override;
-    void OnEscapePressed() noexcept override { HidePanel(); }
+    void OnEscapePressed() noexcept override;
     void OnDeviceLostDetected() noexcept override;
 
 private:
@@ -111,9 +114,12 @@ private:
     ThemePalette         pal_{};
     HitMap               hits_;
     int                  hover_idx_      = -1;
+    int                  focused_idx_    = -1;
+    int                  pressed_idx_    = -1;
     float                current_scalar_ = 1.0f;
     bool                 current_muted_  = false;
     VolumePresetSelectFn on_select_      = nullptr;
+    VolumePresetClosedFn on_closed_      = nullptr;
     void*                cb_ctx_         = nullptr;
     void (*on_device_lost_)(void* ctx)   = nullptr;
 };

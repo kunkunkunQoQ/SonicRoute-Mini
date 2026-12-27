@@ -57,6 +57,7 @@ target_link_libraries(sonicroute_audio_core
 # Apply /O2 /Ot /Ob2 /fp:precise ONLY to DSP & RT hot-path translation units
 sr_apply_dsp_hotpath_flags(
     ${SR_AUDIO_CORE_DSP_SOURCES}
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/realtime/audio_timing.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/realtime/mirror_engine.cpp"
 )
 

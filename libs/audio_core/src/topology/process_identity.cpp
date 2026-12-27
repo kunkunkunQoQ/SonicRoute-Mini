@@ -300,9 +300,17 @@ bool ProcessIdentityResolver::IsSvchostBluetoothMonitor(
 
 std::wstring ProcessIdentityResolver::LookupFriendlyNameFromExe(const std::wstring& exe_path, std::wstring_view stem) noexcept {
     const uint64_t path_hash = HashWideInsensitive(exe_path.c_str());
-    for (const auto& entry : version_cache_) {
-        if (entry.path_hash == path_hash && detail::WideEqualsInsensitive(entry.exe_path, exe_path)) {
-            return entry.friendly_name.empty() ? std::wstring(stem) : entry.friendly_name;
+    for (size_t i = 0; i < version_cache_.size(); ++i) {
+        if (version_cache_[i].path_hash == path_hash &&
+            detail::WideEqualsInsensitive(version_cache_[i].exe_path, exe_path)) {
+            // Promote hit to back (MRU) so long-lived desktop apps are not evicted by FIFO churn.
+            if (i + 1u < version_cache_.size()) {
+                VersionCacheEntry hit = std::move(version_cache_[i]);
+                version_cache_.erase(version_cache_.begin() + static_cast<ptrdiff_t>(i));
+                version_cache_.push_back(std::move(hit));
+            }
+            const auto& mru = version_cache_.back();
+            return mru.friendly_name.empty() ? std::wstring(stem) : mru.friendly_name;
         }
     }
 
@@ -358,15 +366,16 @@ ProcessResolveStatus ProcessIdentityResolver::Resolve(uint32_t pid, ProcessInfo&
                      static_cast<uint64_t>(create_ft.dwLowDateTime);
     }
 
-    // Fast path: check (pid, process_create_ft) cache
+    // Fast path: check (pid, process_create_ft) LRU cache (excluded processes are never inserted)
     if (create_u64 != 0u) {
-        for (const auto& cached : pid_cache_) {
-            if (cached.pid == pid && cached.process_create_ft == create_u64) {
-                const std::wstring_view fname = ExtractFileName(cached.info.exe_path);
-                if (IsSelfExcludedExecutable(fname)) {
-                    return ProcessResolveStatus::Excluded;
+        for (size_t i = 0; i < pid_cache_.size(); ++i) {
+            if (pid_cache_[i].pid == pid && pid_cache_[i].process_create_ft == create_u64) {
+                if (i + 1u < pid_cache_.size()) {
+                    PidCacheEntry hit = std::move(pid_cache_[i]);
+                    pid_cache_.erase(pid_cache_.begin() + static_cast<ptrdiff_t>(i));
+                    pid_cache_.push_back(std::move(hit));
                 }
-                out = cached.info;
+                out = pid_cache_.back().info;
                 return ProcessResolveStatus::Alive;
             }
         }

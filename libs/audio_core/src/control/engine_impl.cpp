@@ -105,6 +105,7 @@ struct VolumeTargetSlot {
     std::wstring endpoint_id;
 
     uint64_t     last_write_tick_ms   = 0;
+    float        last_target_scalar   = -1.0f;
     bool         has_pending          = false;
     uint64_t     pending_cmd_id       = 0;
     uint32_t     pending_drag_version = 0;
@@ -144,11 +145,12 @@ struct AudioEngine::Impl {
         StopWorker();
 #if SR_INTERNAL_HAS_RT_MIRROR
         {
-            AcquireSRWLockExclusive(&mirror_lock_);
-            if (mirror_engine_) {
-                mirror_engine_->StopAll();
-                mirror_engine_.reset();
+            rt::MirrorEngine* me = mirror_engine_ptr_.exchange(nullptr, std::memory_order_acq_rel);
+            if (me) {
+                me->StopAll();
             }
+            AcquireSRWLockExclusive(&mirror_lock_);
+            mirror_engine_.reset();
             ReleaseSRWLockExclusive(&mirror_lock_);
         }
 #endif
@@ -326,12 +328,27 @@ struct AudioEngine::Impl {
         ReleaseSRWLockShared(&route_mem_lock_);
     }
 
+#if SR_INTERNAL_HAS_RT_MIRROR
+    rt::MirrorEngine* EnsureMirrorEngine() noexcept {
+        rt::MirrorEngine* me = mirror_engine_ptr_.load(std::memory_order_acquire);
+        if (me) {
+            return me;
+        }
+        AcquireSRWLockExclusive(&mirror_lock_);
+        if (!mirror_engine_) {
+            mirror_engine_.reset(new (std::nothrow) rt::MirrorEngine(config_.sync_cluster_ms));
+            mirror_engine_ptr_.store(mirror_engine_.get(), std::memory_order_release);
+        }
+        me = mirror_engine_.get();
+        ReleaseSRWLockExclusive(&mirror_lock_);
+        return me;
+    }
+#endif
+
     uint32_t ActiveMirrorCount() const noexcept {
 #if SR_INTERNAL_HAS_RT_MIRROR
-        AcquireSRWLockShared(&mirror_lock_);
-        const uint32_t count = mirror_engine_ ? mirror_engine_->ActiveMirrorCount() : 0u;
-        ReleaseSRWLockShared(&mirror_lock_);
-        return count;
+        rt::MirrorEngine* me = mirror_engine_ptr_.load(std::memory_order_acquire);
+        return me ? me->ActiveMirrorCount() : 0u;
 #else
         return 0u;
 #endif
@@ -340,24 +357,29 @@ struct AudioEngine::Impl {
     Status StartMirror(const MirrorSpec& spec, uint64_t& out_mirror_id) noexcept {
         out_mirror_id = 0u;
 #if SR_INTERNAL_HAS_RT_MIRROR
-        Status st = Status::Internal;
-        AcquireSRWLockExclusive(&mirror_lock_);
-        if (!mirror_engine_) {
-            mirror_engine_.reset(new (std::nothrow) rt::MirrorEngine(config_.sync_cluster_ms));
+        MirrorSpec normalized = spec;
+        normalized.target_device_id = policy::UnpackDeviceId(spec.target_device_id);
+        if (!spec.target_device_id.empty() && normalized.target_device_id.empty()) {
+            return Status::InvalidArg;
         }
-        if (mirror_engine_) {
-            st = mirror_engine_->StartMirror(spec, out_mirror_id);
-            if (st == Status::Ok && out_mirror_id != 0u) {
-                active_mirrors_.push_back(ActiveMirrorRecord{
-                    out_mirror_id,
-                    spec.target_pid,
-                    policy::UnpackDeviceId(spec.target_device_id)
-                });
-            }
-        }
-        ReleaseSRWLockExclusive(&mirror_lock_);
 
-        if (st == Status::Ok) {
+        rt::MirrorEngine* me = EnsureMirrorEngine();
+        if (!me) {
+            return Status::Internal;
+        }
+
+        // Never hold mirror_lock_ across StartMirror (which spawns threads and waits up to 3s).
+        const SnapshotPtr initial_snap = LatestSnapshot();
+        const Status st = me->StartMirror(normalized, out_mirror_id, initial_snap.Get());
+        if (st == Status::Ok && out_mirror_id != 0u) {
+            AcquireSRWLockExclusive(&mirror_lock_);
+            active_mirrors_.push_back(ActiveMirrorRecord{
+                out_mirror_id,
+                spec.target_pid,
+                std::move(normalized.target_device_id)
+            });
+            ReleaseSRWLockExclusive(&mirror_lock_);
+
             mirror_state_dirty_.store(true, std::memory_order_release);
             if (wake_event_.Valid()) {
                 SetEvent(wake_event_.Get());
@@ -373,10 +395,8 @@ struct AudioEngine::Impl {
 
     Status UpdateMirrorGain(uint64_t mirror_id, float gain, bool muted) noexcept {
 #if SR_INTERNAL_HAS_RT_MIRROR
-        AcquireSRWLockShared(&mirror_lock_);
-        const Status st = mirror_engine_ ? mirror_engine_->UpdateMirrorGain(mirror_id, gain, muted) : Status::DeviceNotFound;
-        ReleaseSRWLockShared(&mirror_lock_);
-        return st;
+        rt::MirrorEngine* me = mirror_engine_ptr_.load(std::memory_order_acquire);
+        return me ? me->UpdateMirrorGain(mirror_id, gain, muted) : Status::DeviceNotFound;
 #else
         (void)mirror_id;
         (void)gain;
@@ -387,10 +407,12 @@ struct AudioEngine::Impl {
 
     Status GetMirrorStats(uint64_t mirror_id, MirrorStats& out_stats) const noexcept {
 #if SR_INTERNAL_HAS_RT_MIRROR
-        AcquireSRWLockShared(&mirror_lock_);
-        const Status st = mirror_engine_ ? mirror_engine_->GetMirrorStats(mirror_id, out_stats) : Status::DeviceNotFound;
-        ReleaseSRWLockShared(&mirror_lock_);
-        return st;
+        rt::MirrorEngine* me = mirror_engine_ptr_.load(std::memory_order_acquire);
+        if (!me) {
+            out_stats = MirrorStats{};
+            return Status::DeviceNotFound;
+        }
+        return me->GetMirrorStats(mirror_id, out_stats);
 #else
         (void)mirror_id;
         out_stats = MirrorStats{};
@@ -400,15 +422,19 @@ struct AudioEngine::Impl {
 
     void StopMirror(uint64_t mirror_id) noexcept {
 #if SR_INTERNAL_HAS_RT_MIRROR
-        AcquireSRWLockExclusive(&mirror_lock_);
-        if (mirror_engine_) {
-            mirror_engine_->StopMirror(mirror_id);
+        {
+            AcquireSRWLockExclusive(&mirror_lock_);
+            active_mirrors_.erase(
+                std::remove_if(active_mirrors_.begin(), active_mirrors_.end(),
+                    [mirror_id](const ActiveMirrorRecord& r) noexcept { return r.mirror_id == mirror_id; }),
+                active_mirrors_.end());
+            ReleaseSRWLockExclusive(&mirror_lock_);
         }
-        active_mirrors_.erase(
-            std::remove_if(active_mirrors_.begin(), active_mirrors_.end(),
-                [mirror_id](const ActiveMirrorRecord& r) noexcept { return r.mirror_id == mirror_id; }),
-            active_mirrors_.end());
-        ReleaseSRWLockExclusive(&mirror_lock_);
+
+        // StopMirror joins render/capture threads; run outside mirror_lock_.
+        if (rt::MirrorEngine* me = mirror_engine_ptr_.load(std::memory_order_acquire)) {
+            me->StopMirror(mirror_id);
+        }
 
         mirror_state_dirty_.store(true, std::memory_order_release);
         if (wake_event_.Valid()) {
@@ -458,20 +484,30 @@ struct AudioEngine::Impl {
         if (endpoint_watch_active_ || metering_active_) {
             return topology::WatchMode::Full;
         }
-        if (config_.watch_sessions_on_idle || HasSavedRouteMemory()) {
+        if (config_.watch_sessions_on_idle || HasSavedRouteMemory() || ActiveMirrorCount() != 0u) {
             return topology::WatchMode::SessionCreation;
         }
         return topology::WatchMode::None;
     }
 
-    void ReconcileWatchMode() noexcept {
+    void ReconcileWatchMode(bool force_rebuild = false) noexcept {
+        const topology::WatchMode prev    = topology_.CurrentWatchMode();
         const topology::WatchMode desired = DesiredWatchMode();
-        if (topology_.CurrentWatchMode() != desired) {
+        const bool metering_changed       = (topology_.IsMeteringEnabled() != metering_active_);
+        const bool metering_turned_on     = metering_active_ && !topology_.IsMeteringEnabled();
+
+        if (metering_changed) {
+            topology_.SetMeteringEnabled(metering_active_);
+        }
+        if (prev != desired) {
             topology_.SetWatchMode(desired);
-            if (desired != topology::WatchMode::None) {
-                // Rebuild attaches per-endpoint / session watches cleanly
-                PerformRebuild(false, false);
-            }
+        }
+
+        // Only rebuild when upgrading watch mode or turning metering ON (to bind COM watches/meters).
+        // Downgrading (e.g. Full -> SessionCreation on panel close) detaches watches in-place with zero rebuild.
+        const bool upgraded = static_cast<uint8_t>(desired) > static_cast<uint8_t>(prev);
+        if (force_rebuild || upgraded || metering_turned_on) {
+            PerformRebuild(false, false);
         }
     }
 
@@ -497,7 +533,7 @@ struct AudioEngine::Impl {
         }
     }
 
-    void PublishSnapshot(AudioSnapshot* new_snap, uint32_t extra_events) noexcept {
+    void PublishSnapshot(AudioSnapshot* new_snap, uint32_t extra_events, bool keep_peaks = false) noexcept {
         if (!new_snap) {
             return;
         }
@@ -509,6 +545,9 @@ struct AudioEngine::Impl {
         new_snap->foreground_pid      = foreground_pid_.load(std::memory_order_relaxed);
 
         // Attach active forwarded mirror sink IDs onto matching AppAudioInfo entries
+        for (auto& app : new_snap->apps) {
+            app.mirror_sink_ids.clear();
+        }
         {
             AcquireSRWLockShared(&mirror_lock_);
             if (!active_mirrors_.empty()) {
@@ -524,12 +563,14 @@ struct AudioEngine::Impl {
             ReleaseSRWLockShared(&mirror_lock_);
         }
 
-        // Reset lock-free peak slots for the new generation layout before publishing
+        // Reset lock-free peak slots only when slot layout may have changed (not on Volumes-only refresh)
         const uint32_t old_slots = std::min(peak_slot_count_.load(std::memory_order_relaxed), kMaxPeakSlots);
         const uint32_t new_slots = std::min(new_snap->total_peak_slots, kMaxPeakSlots);
-        const uint32_t clear_n   = std::max(old_slots, new_slots);
-        for (uint32_t i = 0; i < clear_n; ++i) {
-            peaks_[i].store(0.0f, std::memory_order_relaxed);
+        if (!keep_peaks || new_slots != old_slots) {
+            const uint32_t clear_n = std::max(old_slots, new_slots);
+            for (uint32_t i = 0; i < clear_n; ++i) {
+                peaks_[i].store(0.0f, std::memory_order_relaxed);
+            }
         }
         peak_slot_count_.store(new_slots, std::memory_order_release);
         peak_generation_.store(gen, std::memory_order_release);
@@ -548,18 +589,33 @@ struct AudioEngine::Impl {
         UpdateMeterTimerGate();
     }
 
+    void QueueTopologyRefresh(uint32_t dirty) noexcept {
+        pending_dirty_ |= dirty;
+        if (!coalesce_armed_) {
+            ArmOneShotTimer(coalesce_timer_.Get(), kBurstCoalesceMs);
+            coalesce_armed_ = true;
+        }
+    }
+
     void ScheduleRecovery(HRESULT fault_hr) noexcept {
         app_policy_.Reset();
         sys_policy_.Reset();
+        if (fault_hr == AUDCLNT_E_SERVICE_NOT_RUNNING || fault_hr == RPC_E_DISCONNECTED ||
+            fault_hr == HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE)) {
+            service_disconnected_ = true;
+        }
         if (recovery_timer_armed_) return;
         EmitEvent(static_cast<uint32_t>(EventMask::EngineFault), CurrentGeneration(), static_cast<int32_t>(fault_hr));
-        // Enumerator creation can succeed while session enumeration still fails. Always
-        // return to the worker loop before trying again, including the first attempt.
-        if (recovery_attempt_ <= kMaxRecoveryRetries) {
-            ArmOneShotTimer(recovery_timer_.Get(), recovery_attempt_ * 500u);
+        // Attempt 0 waits 500ms (never 1ms), backing off up to a steady-state 10s probe so slow
+        // audio driver/service restarts can never permanently wedge the engine.
+        const uint32_t delay_ms = (recovery_attempt_ < 20u)
+            ? std::min<uint32_t>((recovery_attempt_ + 1u) * 500u, 10000u)
+            : 10000u;
+        ArmOneShotTimer(recovery_timer_.Get(), delay_ms);
+        if (recovery_attempt_ < 100u) {
             ++recovery_attempt_;
-            recovery_timer_armed_ = true;
         }
+        recovery_timer_armed_ = true;
     }
 
     void RunRecoveryAttempt() noexcept {
@@ -583,7 +639,7 @@ struct AudioEngine::Impl {
         return false;
     }
 
-    bool ApplySavedRouteMemory(AudioSnapshot& snap, bool device_activated) noexcept {
+    bool ApplySavedRouteMemory(AudioSnapshot& snap, const std::vector<std::wstring>& arrived) noexcept {
         std::vector<RouteMemoryEntry> mem_copy;
         {
             AcquireSRWLockShared(&route_mem_lock_);
@@ -610,12 +666,14 @@ struct AudioEngine::Impl {
                 }),
             applied_routes_.end());
 
-        // When a device transitions to ACTIVE, allow re-applying saved routes targeting now-active devices
-        if (device_activated) {
+        // A new headset must not undo a manual override on an unrelated device.
+        if (!arrived.empty()) {
             applied_routes_.erase(
                 std::remove_if(applied_routes_.begin(), applied_routes_.end(),
                     [&](const AppliedRouteRecord& rec) noexcept {
-                        return EndpointIsActiveInSnapshot(snap, rec.flow, rec.endpoint_id);
+                        return std::any_of(arrived.begin(), arrived.end(), [&](const auto& id) {
+                            return detail::WideEqualsInsensitive(id, rec.endpoint_id);
+                        });
                     }),
                 applied_routes_.end());
         }
@@ -683,7 +741,117 @@ struct AudioEngine::Impl {
         return any_applied;
     }
 
+    std::vector<uint32_t> CollectMirrorSourcePids(const AudioSnapshot* prev) const noexcept {
+        std::vector<uint32_t> sources;
+        auto add_unique = [&](uint32_t pid) {
+            if (pid != 0u && std::find(sources.begin(), sources.end(), pid) == sources.end()) {
+                sources.push_back(pid);
+            }
+        };
+        AcquireSRWLockShared(&mirror_lock_);
+        for (const auto& rec : active_mirrors_) {
+            add_unique(rec.pid);
+        }
+        ReleaseSRWLockShared(&mirror_lock_);
+
+        // Also include sibling PIDs of mirrored apps (e.g. Chrome/Discord multi-process trees)
+        // so SessionEventsCallback & active_render_ids track native output across the whole app.
+        if (prev && !sources.empty()) {
+            const size_t base_n = sources.size();
+            for (size_t i = 0; i < base_n; ++i) {
+                const uint32_t pid = sources[i];
+                for (const auto& app : prev->apps) {
+                    if (app.is_system_sounds) continue;
+                    bool match = (app.pid == pid);
+                    if (!match) {
+                        for (uint32_t sib : app.sibling_pids) {
+                            if (sib == pid) { match = true; break; }
+                        }
+                    }
+                    if (match) {
+                        add_unique(app.pid);
+                        for (uint32_t sib : app.sibling_pids) {
+                            add_unique(sib);
+                        }
+                    }
+                }
+            }
+        }
+        return sources;
+    }
+
+    bool PerformVolumesFastRefresh() noexcept {
+        const auto previous = LatestSnapshot();
+        if (!previous || previous->generation == 0u) {
+            return false;
+        }
+        AudioSnapshot* next = new (std::nothrow) AudioSnapshot();
+        if (!next) {
+            return false;
+        }
+        next->default_render_id  = previous->default_render_id;
+        next->default_capture_id = previous->default_capture_id;
+        next->render_endpoints   = previous->render_endpoints;
+        next->capture_endpoints  = previous->capture_endpoints;
+        next->apps               = previous->apps;
+        next->total_peak_slots   = previous->total_peak_slots;
+        next->all_mics_muted     = previous->all_mics_muted;
+        next->any_mic_present    = previous->any_mic_present;
+        const HRESULT hr = topology_.RefreshVolumesFast(*next);
+        if (FAILED(hr)) {
+            delete next;
+            if (detail::IsAudioServiceFault(hr)) {
+                ScheduleRecovery(hr);
+                return true; // Recovery scheduled; do not fall through to immediate rebuild
+            }
+            return false; // Device invalidated -> caller falls back to full PerformRebuild
+        }
+        next->last_hr = static_cast<int32_t>(hr);
+        PublishSnapshot(next, 0u, true /* keep_peaks */);
+        return true;
+    }
+
+    bool PerformSessionsFastRebuild(bool refresh_endpoint_volumes, bool check_route_memory) noexcept {
+        const auto previous = LatestSnapshot();
+        if (!previous || previous->generation == 0u) {
+            return false;
+        }
+        if (topology_.CurrentWatchMode() != DesiredWatchMode() ||
+            topology_.IsMeteringEnabled() != metering_active_) {
+            return false;
+        }
+
+        AudioSnapshot* next = new (std::nothrow) AudioSnapshot();
+        if (!next) {
+            return false;
+        }
+
+        topology_.SetMirrorSources(CollectMirrorSourcePids(previous.Get()));
+        const HRESULT hr = topology_.RebuildSessionsFast(*previous, *next, app_policy_, refresh_endpoint_volumes);
+        if (FAILED(hr)) {
+            delete next;
+            if (detail::IsAudioServiceFault(hr)) {
+                ScheduleRecovery(hr);
+                return true;
+            }
+            return false;
+        }
+
+        next->last_hr = static_cast<int32_t>(hr);
+        if (check_route_memory) {
+            (void)ApplySavedRouteMemory(*next, {});
+        }
+#if SR_INTERNAL_HAS_RT_MIRROR
+        if (rt::MirrorEngine* me = mirror_engine_ptr_.load(std::memory_order_acquire)) {
+            me->ReconcileEndpoints(*next, {});
+        }
+#endif
+        PublishSnapshot(next, 0u, false);
+        return true;
+    }
+
     void PerformRebuild(bool device_activated, bool check_route_memory) noexcept {
+        topology_.SetMeteringEnabled(metering_active_);
         topology_.SetWatchMode(DesiredWatchMode());
 
         AudioSnapshot* next = new (std::nothrow) AudioSnapshot();
@@ -691,8 +859,9 @@ struct AudioEngine::Impl {
             return;
         }
 
-        std::vector<std::wstring> changed_endpoints;
-        const HRESULT hr = topology_.RebuildSnapshot(*next, app_policy_, changed_endpoints);
+        const auto previous = LatestSnapshot();
+        topology_.SetMirrorSources(CollectMirrorSourcePids(previous.Get()));
+        const HRESULT hr = topology_.RebuildSnapshot(*next, app_policy_);
         if (FAILED(hr)) {
             delete next;
             if (detail::IsAudioServiceFault(hr)) {
@@ -711,26 +880,25 @@ struct AudioEngine::Impl {
         recovery_attempt_ = 0u;
         next->last_hr = static_cast<int32_t>(hr);
 
+        const auto changes = topology_.CollectChanges(*previous, *next);
+        if (check_route_memory || device_activated || !changes.arrived.empty()) {
+            (void)ApplySavedRouteMemory(*next, changes.arrived);
+        }
+
 #if SR_INTERNAL_HAS_RT_MIRROR
-        if (!changed_endpoints.empty()) {
-            AcquireSRWLockShared(&mirror_lock_);
-            if (mirror_engine_) {
-                for (const auto& ep_id : changed_endpoints) {
-                    mirror_engine_->InvalidateEndpointProbeCache(ep_id);
-                }
-            }
-            ReleaseSRWLockShared(&mirror_lock_);
+        if (rt::MirrorEngine* me = mirror_engine_ptr_.load(std::memory_order_acquire)) {
+            me->ReconcileEndpoints(*next, changes.invalidated);
+            // The service may come back with identical endpoint IDs while
+            // an old event-driven capture client is still asleep.
+            if (service_disconnected_) me->NotifyPowerResume();
         }
 #endif
-
-        if (check_route_memory || device_activated) {
-            (void)ApplySavedRouteMemory(*next, device_activated);
-        }
+        service_disconnected_ = false;
 
         // Check if diagnostic flags changed relative to current snapshot
         uint32_t extra_events = 0u;
         {
-            SnapshotPtr prev = LatestSnapshot();
+            const auto& prev = previous;
             if (prev) {
                 uint32_t prev_diag = 0u;
                 for (const auto& e : prev->render_endpoints)  prev_diag |= static_cast<uint32_t>(e.diagnostics);
@@ -748,7 +916,7 @@ struct AudioEngine::Impl {
             }
         }
 
-        PublishSnapshot(next, extra_events);
+        PublishSnapshot(next, extra_events, false);
     }
 
     // ==================== Volume Coalescer (Leading-Edge + 60 ms Window) ====================
@@ -768,6 +936,16 @@ struct AudioEngine::Impl {
                     return slot;
                 }
             }
+        }
+
+        if (vol_slots_.size() > 32u) {
+            const uint64_t now_ms = GetTickCount64();
+            vol_slots_.erase(
+                std::remove_if(vol_slots_.begin(), vol_slots_.end(),
+                    [now_ms](const VolumeTargetSlot& s) noexcept {
+                        return !s.has_pending && (now_ms - s.last_write_tick_ms > 5000u);
+                    }),
+                vol_slots_.end());
         }
 
         VolumeTargetSlot fresh{};
@@ -799,6 +977,11 @@ struct AudioEngine::Impl {
         }
 
         slot.last_write_tick_ms = now_ms;
+        if (SUCCEEDED(hr)) {
+            slot.last_target_scalar = actual_scalar;
+        } else if (scalar >= 0.0f) {
+            slot.last_target_scalar = ClampUnit(scalar);
+        }
         slot.has_pending        = false;
         slot.pending_drag_version = 0u;
         slot.pending_scalar     = -1.0f;
@@ -818,11 +1001,7 @@ struct AudioEngine::Impl {
             ScheduleRecovery(hr);
         } else if (SUCCEEDED(hr)) {
             // Schedule coalesced snapshot update so Snapshot reflects new volume/mute cleanly
-            pending_dirty_ |= topology::DirtyBits::Volumes;
-            if (!coalesce_armed_) {
-                ArmOneShotTimer(coalesce_timer_.Get(), kBurstCoalesceMs);
-                coalesce_armed_ = true;
-            }
+            QueueTopologyRefresh(topology::DirtyBits::Volumes);
         }
     }
 
@@ -872,7 +1051,8 @@ struct AudioEngine::Impl {
         slot.pending_cmd_id       = cmd_id;
         slot.pending_drag_version = std::max(slot.pending_drag_version, cmd.drag_version);
         if (cmd.scalar >= 0.0f) {
-            slot.pending_scalar = cmd.scalar;
+            slot.pending_scalar     = cmd.scalar;
+            slot.last_target_scalar = ClampUnit(cmd.scalar);
         }
         RearmVolumeCoalesceTimer(now_ms);
     }
@@ -1166,6 +1346,26 @@ struct AudioEngine::Impl {
 
         const uint32_t pref_pid = (cmd.pid != 0u) ? cmd.pid : foreground_pid_.load(std::memory_order_relaxed);
 
+        const uint64_t now_ms = GetTickCount64();
+        auto latest_slot_scalar = [&](bool is_ep, DataFlow flow, uint32_t pid, std::wstring_view ep_id, float snap_val) noexcept -> float {
+            const uint64_t hash = is_ep ? HashWideInsensitive(ep_id.data()) : 0u;
+            for (const auto& s : vol_slots_) {
+                if (s.is_endpoint != is_ep || s.flow != flow) continue;
+                const bool match = is_ep
+                    ? (s.endpoint_hash == hash && detail::WideEqualsInsensitive(s.endpoint_id, ep_id))
+                    : (s.pid == pid);
+                if (!match) continue;
+                if (s.has_pending && s.pending_scalar >= 0.0f) {
+                    return s.pending_scalar;
+                }
+                if (s.last_target_scalar >= 0.0f && (now_ms - s.last_write_tick_ms) <= 500u) {
+                    return s.last_target_scalar;
+                }
+                break;
+            }
+            return snap_val;
+        };
+
         if (!alt && !shift) {
             // Bucket 1 (Plain): foreground / active app render volume
             const AppAudioInfo* app = PickTargetAppForWheel(*snap, pref_pid);
@@ -1175,11 +1375,12 @@ struct AudioEngine::Impl {
                 EmitCommandResult(res);
                 return;
             }
+            const float base_vol = latest_slot_scalar(false, DataFlow::Render, app->pid, {}, app->render_volume);
             AudioCommand vcmd{};
             vcmd.kind         = CommandKind::SetAppVolume;
             vcmd.flow         = DataFlow::Render;
             vcmd.pid          = app->pid;
-            vcmd.scalar       = ClampUnit(app->render_volume + vol_delta);
+            vcmd.scalar       = ClampUnit(base_vol + vol_delta);
             vcmd.mute_op      = MuteOp::Unchanged;
             vcmd.drag_version = cmd.drag_version;
             HandleVolumeCommand(cmd_id, vcmd);
@@ -1204,11 +1405,12 @@ struct AudioEngine::Impl {
                 EmitCommandResult(res);
                 return;
             }
+            const float base_vol = latest_slot_scalar(true, DataFlow::Render, 0u, def_ep->id, def_ep->volume_scalar);
             AudioCommand vcmd{};
             vcmd.kind         = CommandKind::SetEndpointVolume;
             vcmd.flow         = DataFlow::Render;
             vcmd.endpoint_id  = def_ep->id;
-            vcmd.scalar       = ClampUnit(def_ep->volume_scalar + vol_delta);
+            vcmd.scalar       = ClampUnit(base_vol + vol_delta);
             vcmd.mute_op      = MuteOp::Unchanged;
             vcmd.drag_version = cmd.drag_version;
             HandleVolumeCommand(cmd_id, vcmd);
@@ -1333,13 +1535,10 @@ struct AudioEngine::Impl {
                     topology_.InvalidateProcessCache();
                     app_policy_.Reset();
                     sys_policy_.Reset();
+                    recovery_attempt_ = 0u;
 #if SR_INTERNAL_HAS_RT_MIRROR
-                    {
-                        AcquireSRWLockShared(&mirror_lock_);
-                        if (mirror_engine_) {
-                            mirror_engine_->NotifyPowerResume();
-                        }
-                        ReleaseSRWLockShared(&mirror_lock_);
+                    if (rt::MirrorEngine* me = mirror_engine_ptr_.load(std::memory_order_acquire)) {
+                        me->NotifyPowerResume();
                     }
 #endif
                     DisarmTimer(coalesce_timer_.Get());
@@ -1350,6 +1549,7 @@ struct AudioEngine::Impl {
                 }
 
                 case CommandKind::RefreshNow: {
+                    recovery_attempt_ = 0u;
                     DisarmTimer(coalesce_timer_.Get());
                     coalesce_armed_ = false;
                     pending_dirty_  = 0u;
@@ -1377,11 +1577,15 @@ struct AudioEngine::Impl {
         }
 
         bool has_signal = false;
-        const bool ok   = topology_.SamplePeaks(peaks_, kMaxPeakSlots, has_signal);
+        const HRESULT hr = topology_.SamplePeaks(peaks_, kMaxPeakSlots, has_signal);
         has_active_peak_signal_.store(has_signal, std::memory_order_relaxed);
 
-        if (!ok) {
-            ScheduleRecovery(AUDCLNT_E_SERVICE_NOT_RUNNING);
+        if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED) {
+            QueueTopologyRefresh(topology::DirtyBits::Devices);
+            return;
+        }
+        if (FAILED(hr)) {
+            ScheduleRecovery(hr);
             return;
         }
 
@@ -1466,21 +1670,28 @@ struct AudioEngine::Impl {
                     if ((dirty & topology::DirtyBits::NeedsRecovery) != 0u) {
                         ScheduleRecovery(AUDCLNT_E_SERVICE_NOT_RUNNING);
                     } else {
-                        pending_dirty_ |= dirty;
-                        if (!coalesce_armed_) {
-                            ArmOneShotTimer(coalesce_timer_.Get(), kBurstCoalesceMs);
-                            coalesce_armed_ = true;
-                        }
+                        QueueTopologyRefresh(dirty);
                     }
                 }
             } else if (w == WAIT_OBJECT_0 + 2u) {
-                // 35 ms burst coalescer fired -> single clean topology rebuild
+                // 35 ms burst coalescer fired -> dispatch cheapest valid refresh path
                 coalesce_armed_ = false;
                 const uint32_t dirty = pending_dirty_ | topology_.ConsumeDirtyFlags();
                 pending_dirty_ = 0u;
 
                 if ((dirty & topology::DirtyBits::NeedsRecovery) != 0u) {
                     ScheduleRecovery(AUDCLNT_E_SERVICE_NOT_RUNNING);
+                } else if (dirty == topology::DirtyBits::Volumes) {
+                    if (!PerformVolumesFastRefresh()) {
+                        PerformRebuild(false, false);
+                    }
+                } else if ((dirty & (topology::DirtyBits::Devices |
+                                     topology::DirtyBits::DefaultDevice |
+                                     topology::DirtyBits::DeviceActivated)) == 0u &&
+                           (dirty & topology::DirtyBits::Sessions) != 0u) {
+                    if (!PerformSessionsFastRebuild((dirty & topology::DirtyBits::Volumes) != 0u, true)) {
+                        PerformRebuild(false, true);
+                    }
                 } else {
                     const bool dev_activated = (dirty & topology::DirtyBits::DeviceActivated) != 0u;
                     const bool check_routes  = dev_activated || ((dirty & topology::DirtyBits::Sessions) != 0u);
@@ -1529,6 +1740,7 @@ struct AudioEngine::Impl {
     mutable SRWLOCK mirror_lock_{};
 #if SR_INTERNAL_HAS_RT_MIRROR
     std::unique_ptr<rt::MirrorEngine> mirror_engine_;
+    std::atomic<rt::MirrorEngine*>    mirror_engine_ptr_{nullptr};
 #endif
     std::vector<ActiveMirrorRecord>   active_mirrors_;
     std::atomic<bool>                 mirror_state_dirty_{false};
@@ -1565,6 +1777,7 @@ struct AudioEngine::Impl {
     bool     meter_timer_armed_     = false;
     bool     vol_timer_armed_       = false;
     bool     recovery_timer_armed_  = false;
+    bool     service_disconnected_  = false;
 
     std::vector<VolumeTargetSlot>   vol_slots_;
     std::vector<AppliedRouteRecord> applied_routes_;
@@ -1721,7 +1934,7 @@ uint32_t AudioEngine::QueryFeatureFlags() noexcept {
         flags |= SR_FEAT_PROCESS_LOOPBACK;
     }
 #else
-    if (detail::QueryOsBuildNumber() >= 19041u) {
+    if (detail::QueryOsBuildNumber() >= 20348u) {
         flags |= SR_FEAT_PROCESS_LOOPBACK;
     }
 #endif
@@ -1731,11 +1944,5 @@ uint32_t AudioEngine::QueryFeatureFlags() noexcept {
 uint32_t AudioEngine::QueryOsBuildNumber() noexcept {
     return detail::QueryOsBuildNumber();
 }
-
-struct ActiveMirrorRecord {
-    uint64_t     mirror_id = 0;
-    uint32_t     pid       = 0;
-    std::wstring endpoint_id;
-};
 
 } // namespace sr::audio

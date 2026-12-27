@@ -137,8 +137,9 @@ public:
     }
 
 private:
+    // Keep read-only slab pointer on its own cache line away from the hotly mutated free_mask_.
+    RtAudioPacket*                    slots_ = nullptr;
     alignas(64) std::atomic<uint64_t> free_mask_{0ULL};
-    RtAudioPacket* slots_ = nullptr;
 };
 
 } // namespace sr::audio::rt

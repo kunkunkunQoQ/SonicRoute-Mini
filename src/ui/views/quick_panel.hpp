@@ -109,13 +109,16 @@ public:
 
 protected:
     void OnRender(PanelSurface& surf, GpuContext& gpu) noexcept override;
+    void OnHidePanel() noexcept override;
     void OnPointerMove(float x_dip, float y_dip, WPARAM keys) noexcept override;
     void OnPointerLeave() noexcept override;
+    void OnCaptureLost() noexcept override;
     void OnLButtonDown(float x_dip, float y_dip, WPARAM keys) noexcept override;
     void OnLButtonUp(float x_dip, float y_dip, WPARAM keys) noexcept override;
     void OnRButtonUp(float x_dip, float y_dip, WPARAM keys) noexcept override;
     void OnMouseWheel(float x_dip, float y_dip, int delta, WPARAM keys) noexcept override;
     void OnKeyDown(WPARAM vk, LPARAM lparam) noexcept override;
+    void OnDpiChanged(float new_dpi) noexcept override;
     void OnEscapePressed() noexcept override;
     void OnCustomMessage(UINT msg, WPARAM wParam, LPARAM lParam, bool& handled, LRESULT& result) noexcept override;
     void OnDeviceLostDetected() noexcept override;
@@ -185,14 +188,14 @@ private:
     RectF                    apps_viewport_rc_{};
     uint32_t                 expanded_pid_      = 0;
     uint32_t                 collapsing_pid_    = 0;
-    ULONGLONG                expand_start_ms_   = 0;
+    int64_t                  expand_start_qpc_  = 0;
     float                    expand_duration_ms_ = 180.0f;
     bool                     expand_animating_  = false;
     float                    expand_progress_   = 0.0f;
 
     // Peak smoothing state
     std::vector<SmoothPeakEntry> smooth_peaks_;
-    ULONGLONG                last_frame_ms_     = 0;
+    int64_t                  last_frame_qpc_    = 0;
     bool                     any_peak_nonzero_  = false;
 
     // Optimistic slider drag & monotonic drag_version anti-snapback guard

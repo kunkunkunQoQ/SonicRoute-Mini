@@ -330,6 +330,31 @@ SR_TEST(DspParity, SilenceAndAudioAdvanceByTheSameInputFrames) {
     SR_EXPECT_EQ(audio.AvailableInputFrames(), silence.AvailableInputFrames());
 }
 
+SR_TEST(DspParity, HistoryCompactionKeepsExactSamplesAndResetDropsOldAudio) {
+    StereoResampler stream, reference;
+    SR_REQUIRE(stream.Configure(48000u, 48000u, 32u));
+    SR_REQUIRE(reference.Configure(48000u, 48000u, 32u));
+    constexpr uint32_t block = 479u;
+    std::vector<float> input(2u * (block * 128u + 31u));
+    for (size_t i = 0; i < input.size(); ++i) {
+        input[i] = static_cast<float>(static_cast<int>((i * 37u) % 509u) - 254) / 256.0f;
+    }
+    float expected[block * 2u]{}, actual[block * 2u]{};
+    SR_REQUIRE_EQ(stream.PushInputFrames(input.data(), 31u), 31u);
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        const float* base = input.data() + static_cast<size_t>(i) * block * 2u;
+        reference.Reset();
+        SR_REQUIRE_EQ(reference.PushInputFrames(base, block + 31u), block + 31u);
+        SR_REQUIRE_EQ(reference.ReadOutputFrames(expected, block), block);
+        SR_REQUIRE_EQ(stream.PushInputFrames(base + 62u, block), block);
+        SR_REQUIRE_EQ(stream.ReadOutputFrames(actual, block), block);
+        SR_EXPECT_EQ(std::memcmp(actual, expected, sizeof(actual)), 0);
+    }
+    SR_REQUIRE(stream.Configure(48000u, 48000u, 32u));
+    SR_EXPECT_EQ(stream.AvailableInputFrames(), 0u);
+    SR_EXPECT_EQ(stream.ReadOutputFrames(actual, block), 0u);
+}
+
 SR_TEST(DspParity, StereoResamplerRatesAndZeroSkipUnderRtTrap) {
     constexpr double kTwoPi = 6.28318530717958647692;
 
@@ -442,6 +467,29 @@ SR_TEST(DspParity, StereoResamplerRatesAndZeroSkipUnderRtTrap) {
         // 8820 in -> ~9565 out @ 48/44.1
         SR_EXPECT_TRUE(total_out >= 9500u && total_out <= 9620u);
         SR_EXPECT_NEAR(max_amp, 1.0, 0.03);
+    }
+
+    // Case 3: AdvanceMuted advances phase & consumes input identically to ReadOutputFrames under RT trap
+    {
+        StereoResampler rs_real, rs_muted;
+        SR_REQUIRE(rs_real.Configure(48000u, 44100u, 32u));
+        SR_REQUIRE(rs_muted.Configure(48000u, 44100u, 32u));
+        std::vector<float> in_buf(480u * 2u, 0.25f);
+        std::vector<float> out_buf(512u * 2u, 0.0f);
+
+        sr::test::ResetRtAllocViolations();
+        {
+            sr::audio::detail::ScopedRtHotPath rt;
+            for (int c = 0; c < 10; ++c) {
+                SR_REQUIRE_EQ(rs_real.PushInputFrames(in_buf.data(), 480u), 480u);
+                SR_REQUIRE_EQ(rs_muted.PushInputFrames(in_buf.data(), 480u), 480u);
+                const uint32_t g1 = rs_real.ReadOutputFrames(out_buf.data(), 441u, 1.001);
+                const uint32_t g2 = rs_muted.AdvanceMuted(441u, 1.001);
+                SR_EXPECT_EQ(g1, g2);
+                SR_EXPECT_EQ(rs_real.AvailableInputFrames(), rs_muted.AvailableInputFrames());
+            }
+        }
+        SR_EXPECT_EQ(sr::test::GetRtAllocViolations(), 0ULL);
     }
 }
 

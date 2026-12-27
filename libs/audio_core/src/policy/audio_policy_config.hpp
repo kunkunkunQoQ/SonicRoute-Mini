@@ -108,6 +108,8 @@ private:
     HRESULT ReadRawRole(uint32_t pid, EDataFlow eflow, ERole role, std::wstring& out_packed) noexcept;
 
     detail::ComPtr<IAudioPolicyConfigFactory> factory_;
+    bool                                      init_permanently_failed_ = false;
+    HRESULT                                   cached_init_hr_          = S_OK;
 };
 
 } // namespace sr::audio::policy

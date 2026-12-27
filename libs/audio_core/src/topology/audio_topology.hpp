@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -40,12 +41,30 @@ enum class WatchMode : uint8_t {
     Full            = 2, // + IAudioEndpointVolumeCallback + IAudioSessionEvents
 };
 
+struct EndpointChanges {
+    std::vector<std::wstring> invalidated;
+    std::vector<std::wstring> arrived;
+};
+
+// Remember removals even if the same endpoint returns within one coalescing
+// window. COM callbacks never allocate, call into WASAPI or wait on the worker.
+class EndpointTransitions {
+public:
+    void Removed(const wchar_t* id) noexcept;
+    EndpointChanges Collect(const AudioSnapshot& previous, const AudioSnapshot& current) noexcept;
+private:
+    static constexpr size_t kMaxRemoved = 32;
+    std::atomic<uint64_t> removed_[kMaxRemoved]{};
+    std::atomic<bool> overflow_{false};
+};
+
 // Shared refcounted signal state so late COM RPC callbacks can never UAF AudioTopology
 struct TopologySignalHub {
     std::atomic<uint32_t> ref_count{1u};
     std::atomic<uint32_t> dirty_flags{0u};
     std::atomic<bool>     alive{true};
     HANDLE                wake_event = nullptr;
+    EndpointTransitions   transitions;
 
     void AddRef() noexcept {
         ref_count.fetch_add(1u, std::memory_order_relaxed);
@@ -87,16 +106,34 @@ public:
     HRESULT Recover() noexcept;
 
     void SetWatchMode(WatchMode mode) noexcept;
+    void SetMeteringEnabled(bool enabled) noexcept;
+    void SetMirrorSources(std::vector<uint32_t> pids) noexcept { mirror_sources_ = std::move(pids); }
     [[nodiscard]] WatchMode CurrentWatchMode() const noexcept { return watch_mode_; }
+    [[nodiscard]] bool      IsMeteringEnabled() const noexcept { return metering_enabled_; }
 
     uint32_t ConsumeDirtyFlags() noexcept;
 
     // Enumerates endpoints & sessions, queries persisted routes, assigns peak slots,
-    // reconciles COM watches, and outputs any endpoints whose state/format changed.
+    // and reconciles COM watches.
     HRESULT RebuildSnapshot(
         AudioSnapshot&             out_snapshot,
+        policy::AudioPolicyConfig& app_policy) noexcept;
+
+    // Fast path for DirtyBits::Volumes: refreshes endpoint & session volume/mute from cached
+    // COM interfaces without tearing down watches or re-enumerating devices/processes.
+    HRESULT RefreshVolumesFast(AudioSnapshot& in_out_snapshot) noexcept;
+
+    // Fast path for DirtyBits::Sessions (no endpoint/default changes): preserves existing
+    // endpoint controls, endpoint watches, and endpoint meters; re-enumerates sessions only.
+    HRESULT RebuildSessionsFast(
+        const AudioSnapshot&       previous,
+        AudioSnapshot&             out_snapshot,
         policy::AudioPolicyConfig& app_policy,
-        std::vector<std::wstring>& out_changed_endpoint_ids) noexcept;
+        bool                       refresh_endpoint_volumes) noexcept;
+
+    EndpointChanges CollectChanges(const AudioSnapshot& previous, const AudioSnapshot& current) noexcept {
+        return signal_hub_ ? signal_hub_->transitions.Collect(previous, current) : EndpointChanges{};
+    }
 
     // Direct mixer writes (all stamp kSonicRouteEventContextGuid to break echo loops)
     HRESULT SetEndpointVolume(
@@ -118,8 +155,8 @@ public:
     HRESULT SetGlobalMicMute(MuteOp mute_op, bool& out_all_muted) noexcept;
 
     // Samples bound IAudioMeterInformation objects directly into lock-free atomic peak array.
-    // Returns false if an audio service fault was detected (caller should Recover()).
-    bool SamplePeaks(std::atomic<float>* peaks_out, uint32_t max_slots, bool& out_has_signal) noexcept;
+    // Preserve device invalidation separately from a service-wide disconnect.
+    HRESULT SamplePeaks(std::atomic<float>* peaks_out, uint32_t max_slots, bool& out_has_signal) noexcept;
 
     void InvalidateProcessCache() noexcept { process_resolver_.ClearCaches(); }
 
@@ -127,14 +164,6 @@ public:
     [[nodiscard]] uint32_t             ActiveMeterableCount() const noexcept { return active_meterable_count_; }
 
 private:
-    struct EndpointFormatSig {
-        uint64_t     endpoint_hash   = 0;
-        std::wstring id;
-        uint32_t     sample_rate_hz  = 0;
-        uint16_t     channels        = 0;
-        uint16_t     bits_per_sample = 0;
-    };
-
     struct EndpointControlEntry {
         uint64_t                             endpoint_hash = 0;
         DataFlow                             flow          = DataFlow::Render;
@@ -151,6 +180,7 @@ private:
         uint32_t                            pid              = 0;
         DataFlow                            flow             = DataFlow::Render;
         bool                                is_system_sounds = false;
+        bool                                is_active        = false;
         detail::ComPtr<ISimpleAudioVolume>  simple_volume;
         detail::ComPtr<IAudioSessionControl> session_ctrl;
         detail::ComPtr<IAudioSessionEvents> events_cb;
@@ -162,8 +192,22 @@ private:
         std::vector<detail::ComPtr<IAudioMeterInformation>> meters;
     };
 
+    struct IndirectStrCacheEntry {
+        uint64_t     hash = 0;
+        std::wstring raw;
+        std::wstring resolved;
+        bool         ok = false;
+    };
+
+    struct PassPidCacheEntry {
+        uint32_t             raw_pid = 0;
+        ProcessResolveStatus status  = ProcessResolveStatus::DeadOrInvalid;
+        ProcessInfo          info{};
+    };
+
     void UnregisterAllWatches() noexcept;
-    void UnregisterSessionEventWatches() noexcept;
+    void UnregisterSessionEventWatches(bool keep_mirror_sources = false) noexcept;
+    bool ResolveIndirectCached(std::wstring_view raw, std::wstring& out_resolved) noexcept;
     HRESULT EnumerateFlowEndpoints(
         DataFlow                   flow,
         std::vector<EndpointInfo>& out_endpoints,
@@ -173,25 +217,32 @@ private:
     HRESULT EnumerateFlowSessions(
         DataFlow                                    flow,
         std::vector<AppAudioInfo>&                  apps,
-        std::vector<std::vector<detail::ComPtr<IAudioMeterInformation>>>& app_meters) noexcept;
+        std::vector<std::vector<detail::ComPtr<IAudioMeterInformation>>>& app_meters,
+        std::vector<PassPidCacheEntry>&             pass_pid_cache) noexcept;
 
-    void DetectChangedEndpoints(
-        const AudioSnapshot&       snapshot,
-        std::vector<std::wstring>& out_changed_ids) noexcept;
+    void FinalizeAppsSnapshot(
+        AudioSnapshot&                              out_snapshot,
+        std::vector<std::vector<detail::ComPtr<IAudioMeterInformation>>>& app_meters,
+        uint32_t&                                   next_peak_slot,
+        policy::AudioPolicyConfig&                  app_policy) noexcept;
 
     TopologySignalHub*                     signal_hub_            = nullptr;
     detail::ComPtr<IMMDeviceEnumerator>    enumerator_;
     detail::ComPtr<IMMNotificationClient>  device_notify_cb_;
     bool                                   device_notify_reg_     = false;
     bool                                   include_system_sounds_ = true;
+    bool                                   metering_enabled_      = false;
     WatchMode                              watch_mode_            = WatchMode::None;
     uint32_t                               active_meterable_count_= 0u;
+    size_t                                 endpoint_meter_count_  = 0u;
+    uint32_t                               endpoint_peak_slots_   = 0u;
 
     ProcessIdentityResolver                process_resolver_;
+    std::vector<IndirectStrCacheEntry>     indirect_str_cache_;
     std::vector<EndpointControlEntry>      endpoint_controls_;
     std::vector<SessionControlBinding>     session_controls_;
     std::vector<MeterSlotBinding>          meter_slots_;
-    std::vector<EndpointFormatSig>         prev_endpoint_sigs_;
+    std::vector<uint32_t>                  mirror_sources_;
 };
 
 } // namespace sr::audio::topology

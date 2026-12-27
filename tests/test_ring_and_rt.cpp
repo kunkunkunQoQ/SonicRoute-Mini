@@ -237,10 +237,9 @@ SR_TEST(RingAndRt, StalledSinkCannotStarveLiveOutput) {
             if (slot == kInvalidPacketSlot) break;
             RtPacketDesc packet{};
             packet.slot_index = slot;
-            pool.Retain(slot);
-            if (!stalled.TryPush(packet)) pool.Release(slot);
-            pool.Retain(slot);
-            if (!live.TryPush(packet)) pool.Release(slot);
+            const bool reserve = pool.FreeCount() < kPacketReserve;
+            stalled.Enqueue(pool, packet, reserve);
+            live.Enqueue(pool, packet, reserve);
             pool.Release(slot);
             if (live.TryPop(packet)) {
                 ++delivered;
@@ -252,6 +251,42 @@ SR_TEST(RingAndRt, StalledSinkCannotStarveLiveOutput) {
     SR_EXPECT_TRUE(stalled.ApproxCount() > 0u);
     RtPacketDesc packet{};
     while (stalled.TryPop(packet)) pool.Release(packet.slot_index);
+    SR_EXPECT_EQ(pool.FreeCount(), kPacketPoolSlots);
+}
+
+SR_TEST(RingAndRt, StaggeredStallsDoNotExhaustSharedPackets) {
+    RtPacketPool pool;
+    SR_REQUIRE(pool.Initialize());
+    SinkPacketRing rings[16];
+    uint32_t delivered = 0u;
+    constexpr uint32_t total = 16u * kPacketPoolSlots;
+    {
+        sr::audio::detail::ScopedRtHotPath rt;
+        for (uint32_t i = 0; i < total; ++i) {
+            const auto slot = pool.Acquire();
+            if (slot == kInvalidPacketSlot) break;
+            RtPacketDesc packet{};
+            packet.slot_index = slot;
+            packet.qpc_timestamp = i;
+            const bool reserve = pool.FreeCount() < kPacketReserve;
+            for (auto& ring : rings) ring.Enqueue(pool, packet, reserve);
+            pool.Release(slot);
+            // One more sink stalls each round, so their old packets are disjoint.
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                if (j != 15u && j <= i / kPacketPoolSlots) continue;
+                if (rings[j].TryPop(packet)) {
+                    if (j == 15u && packet.qpc_timestamp == i) ++delivered;
+                    pool.Release(packet.slot_index);
+                }
+            }
+        }
+    }
+    std::printf("Live output delivered %u/%u packets\n", delivered, total);
+    SR_EXPECT_EQ(delivered, total);
+    for (auto& ring : rings) {
+        RtPacketDesc d{};
+        while (ring.TryPop(d)) pool.Release(d.slot_index);
+    }
     SR_EXPECT_EQ(pool.FreeCount(), kPacketPoolSlots);
 }
 
@@ -383,6 +418,26 @@ SR_TEST(RingAndRt, RtParamBlockAndDezipperSmoothness) {
 // ============================================================================
 // 5. AudioClockReader, AudioDriftController & MirrorSyncCluster
 // ============================================================================
+SR_TEST(RingAndRt, ReplugPublishesCompensationToExistingSinks) {
+    RtParamBlock first(0.5f, true), second, third;
+    MirrorSyncCluster cluster(45u);
+    cluster.RegisterSink(1u, 10.0, 44100u, &first);
+    cluster.RegisterSink(2u, 40.0, 96000u, &second);
+    SR_EXPECT_EQ(first.Load().lead_frames, uint16_t{1323u});
+    cluster.RegisterSink(3u, 100.0, 48000u, &third);
+    SR_EXPECT_EQ(second.Load().lead_frames, uint16_t{1440u});
+    cluster.UnregisterSink(3u);
+    SR_EXPECT_EQ(second.Load().lead_frames, uint16_t{0u});
+    cluster.UnregisterSink(2u);
+    SR_EXPECT_EQ(first.Load().lead_frames, uint16_t{0u});
+    cluster.RegisterSink(2u, 20.0, 48000u, &second);
+    SR_EXPECT_EQ(first.Load().lead_frames, uint16_t{441u});
+    SR_EXPECT_TRUE(first.Load().muted);
+    SR_EXPECT_EQ(first.Load().gain, 0.5f);
+    cluster.SetSpreadMs(0u);
+    SR_EXPECT_EQ(first.Load().lead_frames, uint16_t{0u});
+}
+
 SR_TEST(RingAndRt, TimingDriftAndSyncCluster) {
     // Clock reader: 40 ms settle ignore & backwards-position rebase guard
     AudioClockReader reader;
@@ -430,6 +485,16 @@ SR_TEST(RingAndRt, TimingDriftAndSyncCluster) {
             SR_EXPECT_TRUE(r <= 1.0 + AudioDriftController::kMaxFastDeviation + 1.0e-9);
         }
         SR_EXPECT_TRUE(drift.Ratio() > 1.0 + AudioDriftController::kMaxNormalDeviation);
+
+        // 100 Hz ±5 ms capture-vs-render beat sawtooth around target stays suppressed near 1.0
+        drift.Reset();
+        for (int i = 0; i < 300; ++i) {
+            const double sawtooth = ((i % 3) - 1) * 4.5; // -4.5, 0, +4.5 ms at ~111 Hz (dt=3ms)
+            const double r = drift.Update(24.0 + sawtooth, 24.0, 0.003);
+            if (i > 100) {
+                SR_EXPECT_NEAR(r, 1.0, 0.0005);
+            }
+        }
     }
     SR_EXPECT_EQ(sr::test::GetRtAllocViolations(), 0ULL);
 

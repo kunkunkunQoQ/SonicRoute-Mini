@@ -107,7 +107,9 @@ bool TrayHostWindow::Create(
     tray_icon_         = CreateAdaptedTrayIcon(last_dark_taskbar_, last_muted_state_);
     cached_tooltip_.assign(sr::platform::Tr(sr::platform::StrId::AppName));
 
-    (void)AddOrRestoreTrayIcon();
+    if (!AddOrRestoreTrayIcon()) {
+        ScheduleTrayAddRetry();
+    }
     return true;
 }
 
@@ -124,6 +126,7 @@ void TrayHostWindow::Destroy() noexcept {
         }
         ::KillTimer(hwnd_, kTimerGpuCooldown);
         ::KillTimer(hwnd_, kTimerStatusToast);
+        ::KillTimer(hwnd_, kTimerTrayAddRetry);
         RemoveTrayIcon();
         ::DestroyWindow(hwnd_);
         hwnd_ = nullptr;
@@ -293,10 +296,26 @@ bool TrayHostWindow::AddOrRestoreTrayIcon() noexcept {
         return false;
     }
     nid.uVersion = NOTIFYICON_VERSION_4;
-    (void)::Shell_NotifyIconW(NIM_SETVERSION, &nid);
+    v4_active_ = (::Shell_NotifyIconW(NIM_SETVERSION, &nid) != FALSE);
     tray_added_ = true;
+    tray_add_retries_ = 0u;
+    ::KillTimer(hwnd_, kTimerTrayAddRetry);
     wheel_hook_.UpdateIconIdentifier(MakeIconIdentifier());
     return true;
+}
+
+void TrayHostWindow::ScheduleTrayAddRetry() noexcept {
+    if (hwnd_ == nullptr || tray_added_) {
+        return;
+    }
+    constexpr uint32_t kMaxTrayAddRetries = 5u;
+    if (tray_add_retries_ >= kMaxTrayAddRetries) {
+        sr::platform::Log(sr::platform::LogLevel::Warn, "tray", "Shell_NotifyIconW(NIM_ADD) failed after 5 retries");
+        return;
+    }
+    static constexpr uint32_t kDelaysMs[kMaxTrayAddRetries] = { 1000u, 2000u, 4000u, 8000u, 8000u };
+    const uint32_t delay = kDelaysMs[tray_add_retries_++];
+    ArmOneShotTimer(kTimerTrayAddRetry, delay);
 }
 
 void TrayHostWindow::RemoveTrayIcon() noexcept {
@@ -398,6 +417,13 @@ bool TrayHostWindow::UpdateGlobalHotkey(uint32_t mods, uint32_t vk) noexcept {
         hotkey_registered_ = true;
         return true;
     }
+    sr::platform::LogFmt(
+        sr::platform::LogLevel::Warn,
+        "tray",
+        "RegisterHotKey failed (mods=0x%X, vk=0x%X, err=%lu)",
+        static_cast<unsigned>(win_mods),
+        static_cast<unsigned>(vk),
+        static_cast<unsigned long>(::GetLastError()));
     return false;
 }
 
@@ -435,41 +461,60 @@ LRESULT CALLBACK TrayHostWindow::WndProcStatic(HWND hwnd, UINT msg, WPARAM wPara
 LRESULT TrayHostWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept {
     if (taskbar_created_msg_ != 0 && msg == taskbar_created_msg_) {
         tray_added_ = false;
+        tray_add_retries_ = 0u;
         UpdateTrayIcon(last_muted_state_, true);
-        (void)AddOrRestoreTrayIcon();
+        if (!AddOrRestoreTrayIcon()) {
+            ScheduleTrayAddRetry();
+        }
         return 0;
     }
 
     switch (msg) {
     case WM_APP_TRAY_ICON: {
         const UINT evt = LOWORD(lParam);
-        POINT pt{ GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam) };
-        if (pt.x == 0 && pt.y == 0) {
+        POINT pt{};
+        if (v4_active_) {
+            pt = POINT{ GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam) };
+            if (pt.x == 0 && pt.y == 0) {
+                ::GetCursorPos(&pt);
+            }
+        } else {
             ::GetCursorPos(&pt);
         }
         if (evt == WM_MOUSEMOVE || evt == NIN_POPUPOPEN) {
             wheel_hook_.NotifyExplorerHover(pt);
         } else if (evt == WM_LBUTTONUP || evt == NIN_SELECT) {
-            // NOTIFYICON_VERSION_4 fires both WM_LBUTTONUP and NIN_SELECT on single click; deduplicate within 400ms
+            // NOTIFYICON_VERSION_4 fires WM_LBUTTONUP + NIN_SELECT within <10ms for a single click.
+            // Consume the pair cleanly on duplicate (resetting last_left_evt_ = 0) so a rapid second click
+            // is never swallowed.
             const ULONGLONG now = ::GetTickCount64();
-            const bool duplicate = (last_left_evt_ != 0u && last_left_evt_ != evt && (now - last_left_tick_) < 400ULL);
-            last_left_evt_  = evt;
-            last_left_tick_ = now;
-            if (!duplicate && callbacks_.on_tray_left_click) {
-                callbacks_.on_tray_left_click(cb_ctx_, pt);
+            const bool duplicate = (last_left_evt_ != 0u && last_left_evt_ != evt && (now - last_left_tick_) < 120ULL);
+            if (duplicate) {
+                last_left_evt_  = 0u;
+                last_left_tick_ = 0ULL;
+            } else {
+                last_left_evt_  = evt;
+                last_left_tick_ = now;
+                if (callbacks_.on_tray_left_click) {
+                    callbacks_.on_tray_left_click(cb_ctx_, pt);
+                }
             }
         } else if (evt == NIN_KEYSELECT) {
             if (callbacks_.on_tray_left_click) {
                 callbacks_.on_tray_left_click(cb_ctx_, pt);
             }
         } else if (evt == WM_RBUTTONUP || evt == WM_CONTEXTMENU) {
-            // Verbatim Shell/Tray.cs: deduplicate Explorer firing both WM_RBUTTONUP and WM_CONTEXTMENU within 500ms
             const ULONGLONG now = ::GetTickCount64();
-            const bool duplicate = (last_context_evt_ != 0u && last_context_evt_ != evt && (now - last_context_tick_) < 500ULL);
-            last_context_evt_  = evt;
-            last_context_tick_ = now;
-            if (!duplicate && callbacks_.on_tray_right_click) {
-                callbacks_.on_tray_right_click(cb_ctx_, pt);
+            const bool duplicate = (last_context_evt_ != 0u && last_context_evt_ != evt && (now - last_context_tick_) < 150ULL);
+            if (duplicate) {
+                last_context_evt_  = 0u;
+                last_context_tick_ = 0ULL;
+            } else {
+                last_context_evt_  = evt;
+                last_context_tick_ = now;
+                if (callbacks_.on_tray_right_click) {
+                    callbacks_.on_tray_right_click(cb_ctx_, pt);
+                }
             }
         } else if (evt == WM_MBUTTONUP) {
             if (callbacks_.on_tray_middle_click) {
@@ -515,6 +560,13 @@ LRESULT TrayHostWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_SETTINGCHANGE: {
         const wchar_t* section = reinterpret_cast<const wchar_t*>(lParam);
+        if (wParam == SPI_SETWORKAREA || (section != nullptr && ::wcscmp(section, L"TraySettings") == 0)) {
+            wheel_hook_.InvalidateIconRectCache();
+            if (callbacks_.on_display_changed) {
+                callbacks_.on_display_changed(cb_ctx_);
+            }
+            return 0;
+        }
         if (section == nullptr ||
             ::wcscmp(section, L"ImmersiveColorSet") == 0 ||
             ::wcscmp(section, L"WindowsThemeElement") == 0 ||
@@ -563,6 +615,12 @@ LRESULT TrayHostWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
     case WM_TIMER:
         ::KillTimer(hwnd, wParam); // All host timers are strictly one-shot
+        if (wParam == kTimerTrayAddRetry) {
+            if (!tray_added_ && !AddOrRestoreTrayIcon()) {
+                ScheduleTrayAddRetry();
+            }
+            return 0;
+        }
         if (callbacks_.on_timer) {
             callbacks_.on_timer(cb_ctx_, wParam);
         }

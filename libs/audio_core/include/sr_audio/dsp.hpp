@@ -131,16 +131,20 @@ public:
     // RT thread ONLY (strictly zero heap allocation, zero locks)
     uint32_t PushInputFrames(const float* interleaved_stereo, uint32_t frame_count) noexcept;
     uint32_t ReadOutputFrames(float* out_interleaved_stereo, uint32_t max_out_frames, double rate_ratio_adjust = 1.0) noexcept;
+    // Advances phase and consumes buffered input identically to ReadOutputFrames without running FIR convolution.
+    uint32_t AdvanceMuted(uint32_t max_out_frames, double rate_ratio_adjust = 1.0) noexcept;
     uint32_t AvailableInputFrames() const noexcept { return buffered_frames_; }
+    uint32_t InputSampleRateHz() const noexcept { return in_rate_hz_; }
     uint32_t Taps() const noexcept { return taps_; }
 
 private:
-    float*   coeffs_          = nullptr; // kPhases * taps_
+    float*   coeffs_          = nullptr; // (kPhases + 1) * taps_ (extra phase=1.0 row for linear interpolation)
     float*   history_         = nullptr; // kHistoryCap * 2
     uint32_t in_rate_hz_      = 48000;
     uint32_t out_rate_hz_     = 48000;
     uint32_t taps_            = 32;
     uint32_t buffered_frames_ = 0;
+    uint32_t first_frame_     = 0;
     double   phase_pos_       = 0.0;
 };
 

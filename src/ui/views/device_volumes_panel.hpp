@@ -91,8 +91,10 @@ public:
 
 protected:
     void OnRender(PanelSurface& surf, GpuContext& gpu) noexcept override;
+    void OnHidePanel() noexcept override;
     void OnPointerMove(float x_dip, float y_dip, WPARAM keys) noexcept override;
     void OnPointerLeave() noexcept override;
+    void OnCaptureLost() noexcept override;
     void OnLButtonDown(float x_dip, float y_dip, WPARAM keys) noexcept override;
     void OnLButtonUp(float x_dip, float y_dip, WPARAM keys) noexcept override;
     void OnRButtonUp(float x_dip, float y_dip, WPARAM keys) noexcept override;
@@ -157,7 +159,7 @@ private:
 
     std::vector<std::wstring>        row_device_ids_;
     std::vector<SmoothPeakEntry>     smooth_peaks_;
-    ULONGLONG                        last_frame_ms_    = 0;
+    int64_t                          last_frame_qpc_   = 0;
     bool                             any_peak_nonzero_ = false;
 
     DragDevSlider                    drag_{};

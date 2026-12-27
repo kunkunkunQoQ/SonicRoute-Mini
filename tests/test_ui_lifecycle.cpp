@@ -1,7 +1,25 @@
 #include "sr_test_kit.hpp"
 #include "shell/tray_host_window.hpp"
+#include "views/device_targets.hpp"
 
 namespace {
+
+SR_TEST(UiLifecycle, RemapInvalidatesDevicePressButVolumeChangeDoesNot) {
+    sr::audio::AudioSnapshot before, after;
+    before.render_endpoints.resize(2);
+    before.render_endpoints[0].id = L"speaker";
+    before.render_endpoints[1].id = L"headset";
+    after.render_endpoints = before.render_endpoints;
+    after.render_endpoints[0].volume_scalar = 0.42f;
+    SR_EXPECT_FALSE(sr::ui::RenderTargetsChanged(&before, &after));
+    std::swap(after.render_endpoints[0], after.render_endpoints[1]);
+    SR_EXPECT_TRUE(sr::ui::RenderTargetsChanged(&before, &after));
+    after.render_endpoints = before.render_endpoints;
+    after.default_render_id = L"headset";
+    SR_EXPECT_TRUE(sr::ui::RenderTargetsChanged(&before, &after));
+    after.render_endpoints.pop_back();
+    SR_EXPECT_TRUE(sr::ui::RenderTargetsChanged(&before, &after));
+}
 
 SR_TEST(UiLifecycle, DestroyDoesNotCallBackIntoRetiredHost) {
     unsigned late_calls = 0;

@@ -17,7 +17,7 @@
 #include <vector>
 
 #ifndef SR_MINI_VERSION_STRING
-#define SR_MINI_VERSION_STRING "1.0.0"
+#define SR_MINI_VERSION_STRING "1.01"
 #endif
 
 namespace {

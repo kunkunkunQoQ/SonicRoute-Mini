@@ -79,16 +79,26 @@ public:
     [[nodiscard]] HANDLE WaitableHandle() const noexcept { return surface_.WaitableHandle(); }
     [[nodiscard]] virtual bool NeedsAnimation() const noexcept { return entrance_anim_.active; }
 
+    // High-resolution QPC frame delta helper (avoids 15.6 ms GetTickCount64() quantization bugs).
+    [[nodiscard]] static int64_t QueryQpcNow() noexcept;
+    [[nodiscard]] static double  QueryQpcFreqMs() noexcept;
+    [[nodiscard]] static float   StepFrameDeltaSec(int64_t& last_qpc) noexcept;
+
 protected:
     virtual void OnRender(PanelSurface& surf, GpuContext& gpu) noexcept = 0;
+    virtual void OnHidePanel() noexcept {}
     virtual void OnPointerMove(float x_dip, float y_dip, WPARAM keys) noexcept {}
     virtual void OnPointerLeave() noexcept {}
+    virtual void OnCaptureLost() noexcept {}
     virtual void OnLButtonDown(float x_dip, float y_dip, WPARAM keys) noexcept {}
     virtual void OnLButtonUp(float x_dip, float y_dip, WPARAM keys) noexcept {}
     virtual void OnRButtonUp(float x_dip, float y_dip, WPARAM keys) noexcept {}
     virtual void OnMouseWheel(float x_dip, float y_dip, int delta, WPARAM keys) noexcept {}
     virtual void OnKeyDown(WPARAM vk, LPARAM lparam) noexcept {}
     virtual void OnSysKeyDown(WPARAM vk, LPARAM lparam) noexcept {}
+    virtual void OnSysChar(WPARAM ch, LPARAM lparam, bool& handled) noexcept {
+        (void)ch; (void)lparam; handled = false;
+    }
     virtual void OnDpiChanged(float new_dpi) noexcept {}
     virtual void OnCustomMessage(UINT msg, WPARAM wParam, LPARAM lParam, bool& handled, LRESULT& result) noexcept {
         (void)msg; (void)wParam; (void)lParam; handled = false; result = 0;

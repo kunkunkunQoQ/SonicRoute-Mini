@@ -1,4 +1,5 @@
 #include "views/mini_settings_panel.hpp"
+#include "views/device_targets.hpp"
 
 #include "sr_platform/i18n.hpp"
 #include "views/quick_panel.hpp"
@@ -8,7 +9,7 @@
 #include <cstdio>
 
 #ifndef SR_MINI_VERSION_STRING
-#define SR_MINI_VERSION_STRING "1.0.0"
+#define SR_MINI_VERSION_STRING "1.01"
 #endif
 
 namespace sr::ui {
@@ -85,8 +86,14 @@ std::wstring FormatHotkeyLabel(uint32_t mods, uint32_t vk) {
         s += buf;
     } else {
         const UINT sc = ::MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        const bool is_extended =
+            vk == VK_INSERT || vk == VK_DELETE || vk == VK_HOME || vk == VK_END ||
+            vk == VK_PRIOR  || vk == VK_NEXT   || vk == VK_LEFT || vk == VK_RIGHT ||
+            vk == VK_UP     || vk == VK_DOWN   || vk == VK_DIVIDE || vk == VK_NUMLOCK ||
+            vk == VK_RCONTROL || vk == VK_RMENU;
+        const LONG lparam = static_cast<LONG>((sc << 16) | (is_extended ? (1u << 24) : 0u));
         wchar_t key_name[32]{};
-        if (sc != 0 && ::GetKeyNameTextW(static_cast<LONG>(sc << 16), key_name, static_cast<int>(std::size(key_name))) > 0) {
+        if (sc != 0 && ::GetKeyNameTextW(lparam, key_name, static_cast<int>(std::size(key_name))) > 0) {
             s += key_name;
         } else {
             wchar_t buf[16]{};
@@ -112,6 +119,13 @@ void MiniSettingsPanel::SyncState(
     sr::audio::SnapshotPtr          snap,
     const sr::platform::MiniConfig& cfg,
     const ThemePalette&             pal) noexcept {
+    if (RenderTargetsChanged(snap_.Get(), snap.Get())) {
+        if (inline_edit_.IsActive()) {
+            inline_edit_.Commit();
+        }
+        hits_.Clear();
+        has_pressed_ = false;
+    }
     snap_ = std::move(snap);
     cfg_  = cfg;
     pal_  = pal;
@@ -865,7 +879,37 @@ void MiniSettingsPanel::RenderSettingsContent(PanelSurface& surf, GpuContext& gp
     ctx->PopAxisAlignedClip();
 
     content_h_ = (y - start_y) + 4.0f;
-    scroll_y_  = std::clamp(scroll_y_, 0.0f, std::max(0.0f, content_h_ - view_rc.h));
+    const float clamped_scroll = std::clamp(scroll_y_, 0.0f, std::max(0.0f, content_h_ - view_rc.h));
+    if (std::fabs(clamped_scroll - scroll_y_) > 0.5f) {
+        scroll_y_ = clamped_scroll;
+        InvalidateRender();
+    } else {
+        scroll_y_ = clamped_scroll;
+    }
+}
+
+void MiniSettingsPanel::OnHidePanel() noexcept {
+    SetRecordingHotkey(false);
+    swallow_next_syschar_ = false;
+    inline_edit_dev_on_down_.clear();
+    inline_edit_.Cancel();
+    dragging_opacity_ = false;
+    scrollbar_drag_   = false;
+    has_pressed_      = false;
+    has_hover_        = false;
+}
+
+void MiniSettingsPanel::SetRecordingHotkey(bool active) noexcept {
+    if (recording_hotkey_ == active) {
+        return;
+    }
+    recording_hotkey_ = active;
+    if (!active) {
+        swallow_next_syschar_ = false;
+    }
+    if (cb_.on_hotkey_recording_changed) {
+        cb_.on_hotkey_recording_changed(cb_ctx_, active);
+    }
 }
 
 void MiniSettingsPanel::DispatchOpacityDrag(float x_dip) noexcept {
@@ -920,8 +964,15 @@ void MiniSettingsPanel::OnPointerLeave() noexcept {
 }
 
 void MiniSettingsPanel::OnLButtonDown(float x_dip, float y_dip, WPARAM /*keys*/) noexcept {
+    inline_edit_dev_on_down_.clear();
     const HitItem* hit = hits_.HitTest(x_dip, y_dip);
     if (!hit) return;
+
+    if (hit->kind == HitKind::DeviceRename && inline_edit_.IsActive()) {
+        // Remember which device was being edited before WM_KILLFOCUS closes inline_edit_,
+        // so clicking the active row's rename icon toggles editing closed instead of reopening it.
+        inline_edit_dev_on_down_ = inline_edit_.ActiveDeviceId();
+    }
 
     pressed_item_ = *hit;
     has_pressed_  = true;
@@ -971,7 +1022,7 @@ void MiniSettingsPanel::OnLButtonUp(float x_dip, float y_dip, WPARAM /*keys*/) n
     }
 
     if (hit->kind != HitKind::SettingHotkeyRecord && recording_hotkey_) {
-        recording_hotkey_ = false;
+        SetRecordingHotkey(false);
         InvalidateRender();
     }
 
@@ -992,8 +1043,12 @@ void MiniSettingsPanel::OnLButtonUp(float x_dip, float y_dip, WPARAM /*keys*/) n
     case HitKind::DeviceRename:
         if (hit->id < row_device_ids_.size() && hit->id < row_edit_rects_.size() && snap_) {
             const std::wstring& dev_id = row_device_ids_[hit->id];
-            if (inline_edit_.IsActive() && WideEqCI(inline_edit_.ActiveDeviceId(), dev_id)) {
-                inline_edit_.Commit();
+            const bool was_toggling_same = !inline_edit_dev_on_down_.empty() && WideEqCI(inline_edit_dev_on_down_, dev_id);
+            inline_edit_dev_on_down_.clear();
+            if (was_toggling_same || (inline_edit_.IsActive() && WideEqCI(inline_edit_.ActiveDeviceId(), dev_id))) {
+                if (inline_edit_.IsActive()) {
+                    inline_edit_.Commit();
+                }
                 InvalidateRender();
                 break;
             }
@@ -1036,17 +1091,17 @@ void MiniSettingsPanel::OnLButtonUp(float x_dip, float y_dip, WPARAM /*keys*/) n
         if (cb_.on_setting_toggle) cb_.on_setting_toggle(cb_ctx_, static_cast<SettingToggleId>(hit->id));
         break;
     case HitKind::SettingHotkeyRecord:
-        recording_hotkey_ = !recording_hotkey_;
+        SetRecordingHotkey(!recording_hotkey_);
         if (recording_hotkey_) ::SetFocus(hwnd_);
         InvalidateRender();
         break;
     case HitKind::SettingHotkeyDefault:
-        recording_hotkey_ = false;
+        SetRecordingHotkey(false);
         if (cb_.on_setting_hotkey) cb_.on_setting_hotkey(cb_ctx_, kDefaultHotkeyMods, kDefaultHotkeyVk);
         InvalidateRender();
         break;
     case HitKind::SettingHotkeyClear:
-        recording_hotkey_ = false;
+        SetRecordingHotkey(false);
         if (cb_.on_setting_hotkey) cb_.on_setting_hotkey(cb_ctx_, 0, 0);
         InvalidateRender();
         break;
@@ -1113,7 +1168,19 @@ void MiniSettingsPanel::HandleHotkeyCapture(WPARAM vk) noexcept {
         return;
     }
 
-    recording_hotkey_ = false;
+    // Reject dangerous/OS-reserved system shortcuts (Alt+F4, Ctrl+Alt+Del, Win+L).
+    if ((mods == MOD_ALT && vk == VK_F4) ||
+        (mods == (MOD_CONTROL | MOD_ALT) && vk == VK_DELETE) ||
+        (mods == MOD_WIN && vk == 'L')) {
+        if ((mods & MOD_ALT) != 0u) {
+            swallow_next_syschar_ = true;
+        }
+        return;
+    }
+
+    const bool alt_held = (mods & MOD_ALT) != 0u;
+    SetRecordingHotkey(false);
+    swallow_next_syschar_ = alt_held;
     if (cb_.on_setting_hotkey) {
         cb_.on_setting_hotkey(cb_ctx_, mods, static_cast<uint32_t>(vk));
     }
@@ -1128,9 +1195,16 @@ void MiniSettingsPanel::OnSysKeyDown(WPARAM vk, LPARAM /*lparam*/) noexcept {
     if (recording_hotkey_) HandleHotkeyCapture(vk);
 }
 
+void MiniSettingsPanel::OnSysChar(WPARAM /*ch*/, LPARAM /*lparam*/, bool& handled) noexcept {
+    if (recording_hotkey_ || swallow_next_syschar_) {
+        swallow_next_syschar_ = false;
+        handled = true;
+    }
+}
+
 void MiniSettingsPanel::OnEscapePressed() noexcept {
     if (recording_hotkey_) {
-        recording_hotkey_ = false;
+        SetRecordingHotkey(false);
         InvalidateRender();
         return;
     }

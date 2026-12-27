@@ -79,25 +79,31 @@ bool GetEnvVarWide(const wchar_t* name, std::wstring& out_val) {
 }
 
 bool ProbeDirectoryWritable(std::wstring_view dir) noexcept {
-    LARGE_INTEGER qpc{};
-    ::QueryPerformanceCounter(&qpc);
-    wchar_t probe_name[96]{};
-    swprintf_s(
-        probe_name,
-        L".sr_probe_%lu_%lld.tmp",
-        static_cast<unsigned long>(::GetCurrentProcessId()),
-        static_cast<long long>(qpc.QuadPart));
+    try {
+        LARGE_INTEGER qpc{};
+        ::QueryPerformanceCounter(&qpc);
+        wchar_t probe_name[96]{};
+        _snwprintf_s(
+            probe_name,
+            std::size(probe_name),
+            _TRUNCATE,
+            L".sr_probe_%lu_%lld.tmp",
+            static_cast<unsigned long>(::GetCurrentProcessId()),
+            static_cast<long long>(qpc.QuadPart));
 
-    const std::wstring probe_path = JoinPath(dir, probe_name);
-    UniqueFileHandle h(::CreateFileW(
-        probe_path.c_str(),
-        GENERIC_WRITE,
-        0,
-        nullptr,
-        CREATE_NEW,
-        FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
-        nullptr));
-    return static_cast<bool>(h);
+        const std::wstring probe_path = JoinPath(dir, probe_name);
+        UniqueFileHandle h(::CreateFileW(
+            probe_path.c_str(),
+            GENERIC_WRITE,
+            0,
+            nullptr,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+            nullptr));
+        return static_cast<bool>(h);
+    } catch (...) {
+        return false;
+    }
 }
 
 std::wstring ResolveLocalAppDataDir() {

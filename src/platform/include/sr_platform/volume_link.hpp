@@ -87,8 +87,9 @@ public:
         }
 
         const LinkedEndpointState* src_ep = FindEndpoint(endpoints, source_id);
-        const int  src_before_pct   = src_ep ? std::clamp(src_ep->volume_pct, 0, 100) : 0;
-        const bool src_before_muted = src_ep ? src_ep->muted : false;
+        const bool src_online       = (src_ep != nullptr && src_ep->available);
+        const int  src_before_pct   = src_online ? std::clamp(src_ep->volume_pct, 0, 100) : 0;
+        const bool src_before_muted = src_online ? src_ep->muted : false;
 
         const bool has_vol_write = (target_source_pct >= 0);
         const int  src_after_pct = has_vol_write ? std::clamp(target_source_pct, 0, 100) : src_before_pct;
@@ -106,10 +107,19 @@ public:
 
         // Source write is always emitted first.
         out_actions.push_back(LinkedWriteAction{
-            std::wstring(source_id),
+            src_ep ? src_ep->id : std::wstring(source_id),
             has_vol_write ? src_after_pct : -1,
             resolved_mute,
         });
+
+        // If source_id is missing or offline (e.g., stale UI click during hotplug), do NOT fabricate
+        // src_before_pct == 0 and blast online linked peers upward with a synthetic positive delta.
+        if (!src_online) {
+            if (!in_drag_gesture) {
+                ResetDrag();
+            }
+            return;
+        }
 
         // Mainline rule (ProductAudio.cs): linked propagation applies only when >= 2 outputs are linked
         // AND the controlled source belongs to the linked selection.
@@ -161,8 +171,20 @@ public:
             return;
         }
 
-        for (const auto& peer_id : selection) {
+        for (size_t idx = 0; idx < selection.size(); ++idx) {
+            const auto& peer_id = selection[idx];
             if (EqualsInsensitive(peer_id, source_id)) {
+                continue;
+            }
+            // Skip duplicate peer entries if caller passed an unsanitized selection.
+            bool dup = false;
+            for (size_t prev = 0; prev < idx; ++prev) {
+                if (EqualsInsensitive(selection[prev], peer_id)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
                 continue;
             }
             const LinkedEndpointState* pep = FindEndpoint(endpoints, peer_id);
@@ -178,7 +200,7 @@ public:
                 int anchor_start = cur_pct;
                 PeerAnchor* anchor = nullptr;
                 if (in_drag_gesture && drag_initialized_) {
-                    anchor = FindOrJoinPeerAnchor(peer_id, cur_pct, step_delta, total_delta);
+                    anchor = FindOrJoinPeerAnchor(pep->id, cur_pct, step_delta, total_delta);
                     anchor_start = anchor->start_pct;
                 }
                 const int desired = std::clamp(anchor_start + total_delta, 0, 100);
@@ -200,7 +222,7 @@ public:
             }
 
             if (next_pct >= 0 || peer_mute != LinkedMuteOp::Unchanged) {
-                out_actions.push_back(LinkedWriteAction{ peer_id, next_pct, peer_mute });
+                out_actions.push_back(LinkedWriteAction{ pep->id, next_pct, peer_mute });
             }
         }
     }

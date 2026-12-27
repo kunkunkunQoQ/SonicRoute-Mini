@@ -1,4 +1,5 @@
 #include "views/device_volumes_panel.hpp"
+#include "views/device_targets.hpp"
 
 #include "sr_platform/i18n.hpp"
 
@@ -88,19 +89,50 @@ void DeviceVolumesPanel::SyncState(
     sr::audio::SnapshotPtr          snap,
     const sr::platform::MiniConfig& cfg,
     const ThemePalette&             pal) noexcept {
+    if (RenderTargetsChanged(snap_.Get(), snap.Get()) || cfg_.hidden_device_ids != cfg.hidden_device_ids) {
+        hits_.Clear();
+        has_pressed_ = false;
+        link_press_row_ = -1;
+        if (drag_.dragging && (!snap || std::none_of(snap->render_endpoints.begin(), snap->render_endpoints.end(),
+            [&](const auto& ep) { return ep.available && WideEqCI(ep.id, drag_.endpoint_id); }))) {
+            OnLButtonUp(0, 0, 0);
+        }
+    }
     snap_ = std::move(snap);
     cfg_  = cfg;
     pal_  = pal;
+
+    // Prune smooth_peaks_ for disconnected endpoints so the 64-entry cap never wedges.
+    if (!smooth_peaks_.empty()) {
+        if (!snap_) {
+            smooth_peaks_.clear();
+        } else {
+            smooth_peaks_.erase(
+                std::remove_if(smooth_peaks_.begin(), smooth_peaks_.end(), [&](const SmoothPeakEntry& entry) {
+                    for (const auto& ep : snap_->render_endpoints) {
+                        if (ep.available && sr::platform::Fnv1a64WideInsensitive(ep.id) == entry.hash) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }),
+                smooth_peaks_.end());
+        }
+    }
+
     InvalidateRender();
 }
 
 size_t DeviceVolumesPanel::VisibleDeviceCount() const noexcept {
     if (!snap_) return 0u;
     size_t n = 0;
+    size_t avail = 0;
     for (const auto& ep : snap_->render_endpoints) {
-        if (ep.available && !IsHidden(cfg_, ep.id)) ++n;
+        if (!ep.available) continue;
+        ++avail;
+        if (!IsHidden(cfg_, ep.id)) ++n;
     }
-    return n;
+    return (n > 0u) ? n : avail;
 }
 
 RECT DeviceVolumesPanel::SolveDockRect(
@@ -156,13 +188,23 @@ RECT DeviceVolumesPanel::SolveDockRect(
         static_cast<int>(work_px.top),
         std::max(static_cast<int>(work_px.top), static_cast<int>(work_px.bottom) - rh));
 
-    // If MiniSettingsPanel currently occupies the immediate left slot, try placing DeviceVolumes
-    // cleanly to the left of MiniSettingsPanel; if not enough horizontal room, signal UiHost to clear left.
+    // If MiniSettingsPanel currently occupies an adjacent side slot, check which side it sits on
+    // relative to QuickPanel so we never overlap QuickPanel when QuickPanel is at the screen's left edge.
     if (left_occupied_px != nullptr) {
-        const int far_left_x = static_cast<int>(left_occupied_px->left) - gap_px - width_px;
-        if (far_left_x >= static_cast<int>(work_px.left)) {
-            out_side = DeviceDockSide::Left;
-            return RECT{ far_left_x, ry, far_left_x + width_px, ry + rh };
+        const bool occupied_is_left = (left_occupied_px->right <= anchor_px.left + gap_px);
+        if (occupied_is_left) {
+            const int far_left_x = static_cast<int>(left_occupied_px->left) - gap_px - width_px;
+            if (far_left_x >= static_cast<int>(work_px.left)) {
+                out_side = DeviceDockSide::Left;
+                return RECT{ far_left_x, ry, far_left_x + width_px, ry + rh };
+            }
+        } else {
+            // MiniSettingsPanel fell back to the right of QuickPanel: try docking to the right of Settings.
+            const int far_right_x = static_cast<int>(left_occupied_px->right) + gap_px;
+            if (far_right_x + width_px <= static_cast<int>(work_px.right)) {
+                out_side = DeviceDockSide::Right;
+                return RECT{ far_right_x, ry, far_right_x + width_px, ry + rh };
+            }
         }
         if (out_needs_clear_left != nullptr) {
             *out_needs_clear_left = true;
@@ -215,7 +257,7 @@ void DeviceVolumesPanel::ShowDockedTo(
     const float mon_dpi = QueryMonitorDpiForRect(quick_panel_screen_px);
     dpi_ = mon_dpi;
     const RECT rc = SolveDockRect(quick_panel_screen_px, mon_dpi, left_occupied_px, docked_side_, out_needs_clear_left);
-    last_frame_ms_ = ::GetTickCount64();
+    last_frame_qpc_ = QueryQpcNow();
     pal_ = BuildThemePalette(cfg.theme_mode, cfg.accent_preset, backdrop_.backdrop_active, cfg.background_opacity, backdrop_.provides_window_fill);
     const float slide_dx = (docked_side_ == DeviceDockSide::Left) ? 12.0f
                          : ((docked_side_ == DeviceDockSide::Right) ? -12.0f : 0.0f);
@@ -361,12 +403,8 @@ void DeviceVolumesPanel::OnRender(PanelSurface& surf, GpuContext& gpu) noexcept 
     hits_.Reserve(64);
     row_device_ids_.clear();
 
-    const ULONGLONG now = ::GetTickCount64();
-    const float dt_sec  = (last_frame_ms_ > 0 && now > last_frame_ms_)
-        ? std::clamp(static_cast<float>(now - last_frame_ms_) * 0.001f, 0.004f, 0.1f)
-        : 0.016f;
-    last_frame_ms_    = now;
-    any_peak_nonzero_ = false;
+    const float dt_sec = StepFrameDeltaSec(last_frame_qpc_);
+    any_peak_nonzero_  = false;
 
     const float w      = WidthDip();
     const float h      = HeightDip();
@@ -380,9 +418,17 @@ void DeviceVolumesPanel::OnRender(PanelSurface& surf, GpuContext& gpu) noexcept 
         for (const auto& ep : snap_->render_endpoints) {
             if (ep.available && !IsHidden(cfg_, ep.id)) {
                 list.push_back(&ep);
-                if (IsLinked(cfg_, ep.id)) {
-                    ++active_linked_count;
-                }
+            }
+        }
+        // Match QuickPanel & ComboPopupWindow: fall back to all available endpoints if every device is hidden.
+        if (list.empty()) {
+            for (const auto& ep : snap_->render_endpoints) {
+                if (ep.available) list.push_back(&ep);
+            }
+        }
+        for (const auto* ep : list) {
+            if (IsLinked(cfg_, ep->id)) {
+                ++active_linked_count;
             }
         }
     }
@@ -649,7 +695,22 @@ void DeviceVolumesPanel::OnPointerLeave() noexcept {
     }
 }
 
+void DeviceVolumesPanel::OnHidePanel() noexcept {
+    link_press_row_ = -1;
+    has_pressed_    = false;
+    has_hover_      = false;
+    scrollbar_drag_ = false;
+    last_frame_qpc_ = 0;
+    if (drag_.dragging) {
+        drag_.dragging = false;
+        if (cb_.on_end_endpoint_drag) {
+            cb_.on_end_endpoint_drag(cb_ctx_);
+        }
+    }
+}
+
 void DeviceVolumesPanel::OnLButtonDown(float x_dip, float y_dip, WPARAM keys) noexcept {
+    link_press_row_ = -1;
     const HitItem* hit = hits_.HitTest(x_dip, y_dip);
     if (!hit) return;
 
@@ -658,6 +719,7 @@ void DeviceVolumesPanel::OnLButtonDown(float x_dip, float y_dip, WPARAM keys) no
         // Verbatim mainline OutputVolumesPopupWindow.OnPointerDown: Ctrl+Click anywhere on a row toggles volume link
         link_press_row_ = static_cast<int32_t>(hit->id);
         has_pressed_    = false;
+        ::SetCapture(hwnd_);
         return;
     }
 
@@ -685,11 +747,18 @@ void DeviceVolumesPanel::OnLButtonDown(float x_dip, float y_dip, WPARAM keys) no
     InvalidateRender();
 }
 
+void DeviceVolumesPanel::OnCaptureLost() noexcept {
+    link_press_row_ = -1;
+    has_pressed_ = false;
+    if (drag_.dragging || scrollbar_drag_) OnLButtonUp(0, 0, 0);
+}
+
 void DeviceVolumesPanel::OnLButtonUp(float x_dip, float y_dip, WPARAM /*keys*/) noexcept {
     if (link_press_row_ >= 0) {
         const int32_t pressed_row = link_press_row_;
         link_press_row_ = -1;
         has_pressed_    = false;
+        if (::GetCapture() == hwnd_) ::ReleaseCapture();
         const HitItem* hit = hits_.HitTest(x_dip, y_dip);
         if (hit && IsDeviceRowHitKind(hit->kind) &&
             static_cast<int32_t>(hit->id) == pressed_row &&

@@ -20,9 +20,10 @@ inline constexpr UINT WM_APP_AUDIO_CMD_RES  = WM_APP + 4;
 inline constexpr UINT WM_APP_CHECK_DISMISS  = WM_APP + 5;
 inline constexpr UINT WM_APP_ICONS_READY    = WM_APP + 6;
 
-inline constexpr UINT_PTR kTimerGpuCooldown = 1;
-inline constexpr UINT_PTR kTimerStatusToast = 2;
-inline constexpr int      kGlobalHotkeyId   = 0x5352;
+inline constexpr UINT_PTR kTimerGpuCooldown  = 1;
+inline constexpr UINT_PTR kTimerStatusToast  = 2;
+inline constexpr UINT_PTR kTimerTrayAddRetry = 3;
+inline constexpr int      kGlobalHotkeyId    = 0x5352;
 
 struct TrayHostCallbacks {
     void (*on_tray_left_click)(void* ctx, POINT pt)                                 = nullptr;
@@ -85,6 +86,7 @@ private:
     LRESULT WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept;
 
     bool AddOrRestoreTrayIcon() noexcept;
+    void ScheduleTrayAddRetry() noexcept;
     void RemoveTrayIcon() noexcept;
     HICON CreateAdaptedTrayIcon(bool dark_taskbar, bool muted) noexcept;
     [[nodiscard]] bool QueryTaskbarDarkMode() const noexcept;
@@ -99,6 +101,8 @@ private:
 
     HICON                  tray_icon_          = nullptr;
     bool                   tray_added_         = false;
+    bool                   v4_active_          = true;
+    uint32_t               tray_add_retries_   = 0;
     bool                   last_dark_taskbar_  = true;
     bool                   last_muted_state_   = false;
     std::wstring           cached_tooltip_;

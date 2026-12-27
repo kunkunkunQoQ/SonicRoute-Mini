@@ -329,8 +329,14 @@ ProcessLoopbackSession CreateProcessLoopbackCapture(
             &wf,
             nullptr);
 
-        if (SUCCEEDED(hr) && cfg.use_event) {
+        const bool initialized = SUCCEEDED(hr);
+        if (initialized && cfg.use_event) {
             hr = client->SetEventHandle(capture_event);
+            if (FAILED(hr)) {
+                // Client is already initialized: drop it immediately so the next ladder rung
+                // activates a fresh IAudioClient instead of hitting AUDCLNT_E_ALREADY_INITIALIZED.
+                client.Reset();
+            }
         }
 
         if (SUCCEEDED(hr)) {

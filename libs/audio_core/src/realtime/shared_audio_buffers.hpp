@@ -110,9 +110,11 @@ struct SharedRenderInitResult {
     bool     used_audio_client3    = false;
     bool     used_event_callback   = false;
     bool     short_period_degraded = false;
+    bool     retry_without_event   = false;
+    bool     retry_default_period  = false;
 };
 
-// Negotiates a shared-mode render mix format accepting stereo PCM16/Float32 and 4/6/8-ch Float32 <= 96 kHz directly.
+// Mono/stereo PCM16 or Float32, and 4/6/8-ch Float32 up to 192 kHz.
 HRESULT NegotiateRenderFormat(IAudioClient* client, NegotiatedRenderFormat& out_fmt) noexcept;
 
 // Initializes shared-mode render IAudioClient using IAudioClient3 period ladder (3 ms -> 5 ms -> engine default)

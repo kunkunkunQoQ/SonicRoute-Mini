@@ -88,11 +88,13 @@ public:
         }
     }
 
-    STDMETHODIMP OnDeviceStateChanged(LPCWSTR /*pwstrDeviceId*/, DWORD dwNewState) noexcept override {
+    STDMETHODIMP OnDeviceStateChanged(LPCWSTR id, DWORD dwNewState) noexcept override {
         if (hub_) {
             uint32_t bits = DirtyBits::Devices;
             if (dwNewState == DEVICE_STATE_ACTIVE) {
                 bits |= DirtyBits::DeviceActivated;
+            } else {
+                hub_->transitions.Removed(id);
             }
             hub_->Signal(bits);
         }
@@ -106,8 +108,9 @@ public:
         return S_OK;
     }
 
-    STDMETHODIMP OnDeviceRemoved(LPCWSTR /*pwstrDeviceId*/) noexcept override {
+    STDMETHODIMP OnDeviceRemoved(LPCWSTR id) noexcept override {
         if (hub_) {
+            hub_->transitions.Removed(id);
             hub_->Signal(DirtyBits::Devices);
         }
         return S_OK;
@@ -387,7 +390,6 @@ void AudioTopology::Shutdown() noexcept {
     enumerator_.Reset();
 
     meter_slots_.clear();
-    prev_endpoint_sigs_.clear();
     active_meterable_count_ = 0u;
 
     if (signal_hub_) {
@@ -425,12 +427,17 @@ HRESULT AudioTopology::Recover() noexcept {
 
     if (signal_hub_) {
         auto cb = detail::MakeComObject<DeviceNotificationCallback>(signal_hub_);
-        if (cb) {
-            device_notify_cb_ = cb;
-            if (SUCCEEDED(enumerator_->RegisterEndpointNotificationCallback(device_notify_cb_.Get()))) {
-                device_notify_reg_ = true;
-            }
+        if (!cb) {
+            enumerator_.Reset();
+            return E_OUTOFMEMORY;
         }
+        const HRESULT registration = enumerator_->RegisterEndpointNotificationCallback(cb.Get());
+        if (FAILED(registration)) {
+            enumerator_.Reset();
+            return registration;
+        }
+        device_notify_cb_ = cb;
+        device_notify_reg_ = true;
     }
 
     return S_OK;
@@ -453,9 +460,10 @@ void AudioTopology::SetWatchMode(WatchMode mode) noexcept {
             ep.session_cb_registered = false;
             ep.session_cb.Reset();
         }
-        UnregisterSessionEventWatches();
+        UnregisterSessionEventWatches(false);
     } else if (mode == WatchMode::SessionCreation) {
-        // Detach volume & session-event watches while keeping session-creation notification
+        // Detach volume & non-mirror session-event watches while keeping session-creation
+        // notifications and mirror-source session watches alive (zero rebuild on downgrade!).
         for (auto& ep : endpoint_controls_) {
             if (ep.vol_cb_registered && ep.volume && ep.vol_cb) {
                 (void)ep.volume->UnregisterControlChangeNotify(ep.vol_cb.Get());
@@ -463,7 +471,15 @@ void AudioTopology::SetWatchMode(WatchMode mode) noexcept {
             ep.vol_cb_registered = false;
             ep.vol_cb.Reset();
         }
-        UnregisterSessionEventWatches();
+        UnregisterSessionEventWatches(true);
+    }
+}
+
+void AudioTopology::SetMeteringEnabled(bool enabled) noexcept {
+    metering_enabled_ = enabled;
+    if (!enabled) {
+        meter_slots_.clear();
+        endpoint_meter_count_ = 0u;
     }
 }
 
@@ -474,8 +490,12 @@ uint32_t AudioTopology::ConsumeDirtyFlags() noexcept {
     return signal_hub_->dirty_flags.exchange(DirtyBits::None, std::memory_order_acq_rel);
 }
 
-void AudioTopology::UnregisterSessionEventWatches() noexcept {
+void AudioTopology::UnregisterSessionEventWatches(bool keep_mirror_sources) noexcept {
     for (auto& s : session_controls_) {
+        if (keep_mirror_sources && s.flow == DataFlow::Render && !s.is_system_sounds &&
+            std::find(mirror_sources_.begin(), mirror_sources_.end(), s.pid) != mirror_sources_.end()) {
+            continue;
+        }
         if (s.events_registered && s.session_ctrl && s.events_cb) {
             (void)s.session_ctrl->UnregisterAudioSessionNotification(s.events_cb.Get());
         }
@@ -484,8 +504,43 @@ void AudioTopology::UnregisterSessionEventWatches() noexcept {
     }
 }
 
+bool AudioTopology::ResolveIndirectCached(std::wstring_view raw, std::wstring& out_resolved) noexcept {
+    out_resolved.clear();
+    if (raw.empty()) {
+        return false;
+    }
+    uint64_t h = 14695981039346656037ULL;
+    for (wchar_t c : raw) {
+        h ^= static_cast<uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    for (size_t i = 0; i < indirect_str_cache_.size(); ++i) {
+        if (indirect_str_cache_[i].hash == h && indirect_str_cache_[i].raw == raw) {
+            if (i + 1u < indirect_str_cache_.size()) {
+                IndirectStrCacheEntry hit = std::move(indirect_str_cache_[i]);
+                indirect_str_cache_.erase(indirect_str_cache_.begin() + static_cast<ptrdiff_t>(i));
+                indirect_str_cache_.push_back(std::move(hit));
+            }
+            const auto& mru = indirect_str_cache_.back();
+            if (mru.ok) {
+                out_resolved = mru.resolved;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    const bool ok = detail::ResolveIndirectString(raw, out_resolved);
+    constexpr size_t kMaxIndirectCache = 64u;
+    if (indirect_str_cache_.size() >= kMaxIndirectCache) {
+        indirect_str_cache_.erase(indirect_str_cache_.begin());
+    }
+    indirect_str_cache_.push_back(IndirectStrCacheEntry{ h, std::wstring(raw), ok ? out_resolved : std::wstring{}, ok });
+    return ok;
+}
+
 void AudioTopology::UnregisterAllWatches() noexcept {
-    UnregisterSessionEventWatches();
+    UnregisterSessionEventWatches(false);
     session_controls_.clear();
 
     for (auto& ep : endpoint_controls_) {
@@ -597,7 +652,10 @@ HRESULT AudioTopology::EnumerateFlowEndpoints(
             info.diagnostics |= DiagnosticFlags::DeviceInExclusiveUse;
         }
 
-        // Activate IAudioSessionManager2 for session enumeration & optional OnSessionCreated watch
+        // Activate IAudioSessionManager2 for session enumeration & optional OnSessionCreated watch.
+        // Note: EnumerateFlowSessions runs immediately after EnumerateFlowEndpoints in RebuildSnapshot
+        // and calls GetSessionEnumerator() + GetCount() on every endpoint, arming OnSessionCreated
+        // without needing a duplicate arm_enum pass here.
         if (SUCCEEDED(device->Activate(
                 __uuidof(IAudioSessionManager2),
                 CLSCTX_ALL,
@@ -609,32 +667,26 @@ HRESULT AudioTopology::EnumerateFlowEndpoints(
                 if (scb && SUCCEEDED(ctrl.session_mgr->RegisterSessionNotification(scb.Get()))) {
                     ctrl.session_cb            = scb;
                     ctrl.session_cb_registered = true;
-
-                    // CRITICAL WASAPI quirk: MUST call GetCount() immediately after RegisterSessionNotification
-                    // to arm OnSessionCreated delivery!
-                    detail::ComPtr<IAudioSessionEnumerator> arm_enum;
-                    if (SUCCEEDED(ctrl.session_mgr->GetSessionEnumerator(arm_enum.Put())) && arm_enum) {
-                        int arm_count = 0;
-                        (void)arm_enum->GetCount(&arm_count);
-                    }
                 }
             }
         }
 
-        // Bind endpoint meter slot
+        // Assign endpoint peak slot; activate IAudioMeterInformation lazily ONLY when metering is active
         if (next_peak_slot < kMaxPeakSlots) {
             info.peak_slot = next_peak_slot++;
-            detail::ComPtr<IAudioMeterInformation> meter;
-            if (SUCCEEDED(device->Activate(
-                    __uuidof(IAudioMeterInformation),
-                    CLSCTX_ALL,
-                    nullptr,
-                    meter.PutVoid())) && meter)
-            {
-                MeterSlotBinding binding{};
-                binding.slot = info.peak_slot;
-                binding.meters.push_back(std::move(meter));
-                meter_slots_.push_back(std::move(binding));
+            if (metering_enabled_) {
+                detail::ComPtr<IAudioMeterInformation> meter;
+                if (SUCCEEDED(device->Activate(
+                        __uuidof(IAudioMeterInformation),
+                        CLSCTX_ALL,
+                        nullptr,
+                        meter.PutVoid())) && meter)
+                {
+                    MeterSlotBinding binding{};
+                    binding.slot = info.peak_slot;
+                    binding.meters.push_back(std::move(meter));
+                    meter_slots_.push_back(std::move(binding));
+                }
             }
         }
 
@@ -648,7 +700,8 @@ HRESULT AudioTopology::EnumerateFlowEndpoints(
 HRESULT AudioTopology::EnumerateFlowSessions(
     DataFlow                                                          flow,
     std::vector<AppAudioInfo>&                                        apps,
-    std::vector<std::vector<detail::ComPtr<IAudioMeterInformation>>>& app_meters) noexcept
+    std::vector<std::vector<detail::ComPtr<IAudioMeterInformation>>>& app_meters,
+    std::vector<PassPidCacheEntry>&                                   pass_pid_cache) noexcept
 {
     for (auto& ep_ctrl : endpoint_controls_) {
         if (ep_ctrl.flow != flow || !ep_ctrl.session_mgr) {
@@ -705,7 +758,7 @@ HRESULT AudioTopology::EnumerateFlowSessions(
                     const std::wstring_view raw_disp(disp.Get());
                     if (raw_disp[0] == L'@') {
                         std::wstring resolved;
-                        if (detail::ResolveIndirectString(raw_disp, resolved)) {
+                        if (ResolveIndirectCached(raw_disp, resolved)) {
                             session_display_name = std::move(resolved);
                         }
                     } else {
@@ -726,7 +779,23 @@ HRESULT AudioTopology::EnumerateFlowSessions(
 
             ProcessInfo proc{};
             if (!is_sys) {
-                const ProcessResolveStatus status = process_resolver_.Resolve(static_cast<uint32_t>(raw_pid), proc);
+                const uint32_t rpid = static_cast<uint32_t>(raw_pid);
+                ProcessResolveStatus status = ProcessResolveStatus::DeadOrInvalid;
+                bool found_in_pass = false;
+                for (const auto& cached : pass_pid_cache) {
+                    if (cached.raw_pid == rpid) {
+                        status = cached.status;
+                        if (status == ProcessResolveStatus::Alive) {
+                            proc = cached.info;
+                        }
+                        found_in_pass = true;
+                        break;
+                    }
+                }
+                if (!found_in_pass) {
+                    status = process_resolver_.Resolve(rpid, proc);
+                    pass_pid_cache.push_back(PassPidCacheEntry{ rpid, status, proc });
+                }
                 if (status != ProcessResolveStatus::Alive) {
                     continue;
                 }
@@ -739,7 +808,7 @@ HRESULT AudioTopology::EnumerateFlowSessions(
 
             const uint32_t effective_pid = is_sys ? 0u : proc.pid;
 
-            // Extract simple volume + meter
+            // Extract simple volume + lazy active-only meter
             detail::ComPtr<ISimpleAudioVolume> simple_vol;
             float session_vol  = 1.0f;
             bool  session_mute = false;
@@ -754,17 +823,24 @@ HRESULT AudioTopology::EnumerateFlowSessions(
                 }
             }
 
+            // Only bind IAudioMeterInformation for ACTIVE sessions while metering is enabled:
+            // OnStateChanged fires immediately if an inactive session activates later.
             detail::ComPtr<IAudioMeterInformation> session_meter;
-            (void)base_ctrl.As(session_meter);
+            if (metering_enabled_ && is_active) {
+                (void)base_ctrl.As(session_meter);
+            }
 
             // Track session control for fast SetAppVolume & optional IAudioSessionEvents
             SessionControlBinding scb{};
             scb.pid              = effective_pid;
             scb.flow             = flow;
             scb.is_system_sounds = is_sys;
+            scb.is_active        = is_active;
             scb.simple_volume    = simple_vol;
             scb.session_ctrl     = base_ctrl;
-            if (watch_mode_ == WatchMode::Full && signal_hub_) {
+            const bool mirror_source = flow == DataFlow::Render &&
+                std::find(mirror_sources_.begin(), mirror_sources_.end(), effective_pid) != mirror_sources_.end();
+            if ((watch_mode_ == WatchMode::Full || mirror_source) && signal_hub_) {
                 auto ev = detail::MakeComObject<SessionEventsCallback>(signal_hub_);
                 if (ev && SUCCEEDED(base_ctrl->RegisterAudioSessionNotification(ev.Get()))) {
                     scb.events_cb         = ev;
@@ -833,6 +909,9 @@ HRESULT AudioTopology::EnumerateFlowSessions(
                 app.has_render_session = true;
                 if (is_active) {
                     app.has_active_render = true;
+                    if (mirror_source && (app.active_render_ids.empty() || app.active_render_ids.back() != ep_ctrl.id)) {
+                        app.active_render_ids.push_back(ep_ctrl.id);
+                    }
                 }
                 if (take_vol) {
                     app.render_volume = session_vol;
@@ -859,116 +938,56 @@ HRESULT AudioTopology::EnumerateFlowSessions(
     return S_OK;
 }
 
-void AudioTopology::DetectChangedEndpoints(
-    const AudioSnapshot&       snapshot,
-    std::vector<std::wstring>& out_changed_ids) noexcept
-{
-    out_changed_ids.clear();
-
-    std::vector<EndpointFormatSig> current_sigs;
-    current_sigs.reserve(snapshot.render_endpoints.size() + snapshot.capture_endpoints.size());
-
-    auto collect = [&](const std::vector<EndpointInfo>& list) noexcept {
-        for (const auto& ep : list) {
-            current_sigs.push_back(EndpointFormatSig{
-                ep.endpoint_hash,
-                ep.id,
-                ep.sample_rate_hz,
-                ep.channels,
-                ep.bits_per_sample
-            });
-        }
-    };
-    collect(snapshot.render_endpoints);
-    collect(snapshot.capture_endpoints);
-
-    // Report any previously known endpoint that disappeared or changed format
-    for (const auto& prev : prev_endpoint_sigs_) {
-        bool found_same = false;
-        for (const auto& cur : current_sigs) {
-            if (cur.endpoint_hash == prev.endpoint_hash && detail::WideEqualsInsensitive(cur.id, prev.id)) {
-                if (cur.sample_rate_hz == prev.sample_rate_hz &&
-                    cur.channels == prev.channels &&
-                    cur.bits_per_sample == prev.bits_per_sample)
-                {
-                    found_same = true;
-                }
-                break;
-            }
-        }
-        if (!found_same) {
-            out_changed_ids.push_back(prev.id);
+void EndpointTransitions::Removed(const wchar_t* id) noexcept {
+    if (id && *id) {
+        const auto hash = HashWideInsensitive(id);
+        for (auto& slot : removed_) {
+            uint64_t empty = 0;
+            if (slot.compare_exchange_strong(empty, hash) || empty == hash) return;
         }
     }
-
-    prev_endpoint_sigs_ = std::move(current_sigs);
+    overflow_.store(true);
 }
 
-HRESULT AudioTopology::RebuildSnapshot(
-    AudioSnapshot&             out_snapshot,
-    policy::AudioPolicyConfig& app_policy,
-    std::vector<std::wstring>& out_changed_endpoint_ids) noexcept
-{
-    SR_ASSERT_NOT_RT_THREAD();
-    out_changed_endpoint_ids.clear();
-
-    if (!enumerator_) {
-        const HRESULT hr_rec = Recover();
-        if (FAILED(hr_rec)) {
-            return hr_rec;
+EndpointChanges EndpointTransitions::Collect(const AudioSnapshot& previous, const AudioSnapshot& current) noexcept {
+    EndpointChanges changes;
+    uint64_t removed[kMaxRemoved]{};
+    size_t count = 0;
+    for (auto& slot : removed_) {
+        if (slot.load() != 0u) removed[count++] = slot.exchange(0u);
+    }
+    const bool overflow = overflow_.exchange(false);
+    const auto compare = [&](const auto& before, const auto& after) {
+        const auto find = [](const auto& endpoints, const EndpointInfo& ep) {
+            return std::find_if(endpoints.begin(), endpoints.end(), [&](const EndpointInfo& e) {
+                return e.endpoint_hash == ep.endpoint_hash && detail::WideEqualsInsensitive(e.id, ep.id);
+            });
+        };
+        for (const auto& prev : before) {
+            if (find(after, prev) == after.end()) changes.invalidated.push_back(prev.id);
         }
-    }
-
-    UnregisterAllWatches();
-    meter_slots_.clear();
-    active_meterable_count_ = 0u;
-
-    uint32_t next_peak_slot = 0u;
-
-    HRESULT hr = EnumerateFlowEndpoints(
-        DataFlow::Render,
-        out_snapshot.render_endpoints,
-        out_snapshot.default_render_id,
-        next_peak_slot);
-    if (FAILED(hr)) {
-        return hr;
-    }
-
-    hr = EnumerateFlowEndpoints(
-        DataFlow::Capture,
-        out_snapshot.capture_endpoints,
-        out_snapshot.default_capture_id,
-        next_peak_slot);
-    if (FAILED(hr)) {
-        return hr;
-    }
-
-    // Global mic state
-    out_snapshot.any_mic_present = !out_snapshot.capture_endpoints.empty();
-    if (out_snapshot.any_mic_present) {
-        bool all_muted = true;
-        for (const auto& cap : out_snapshot.capture_endpoints) {
-            if (!cap.muted) {
-                all_muted = false;
-                break;
+        for (const auto& ep : after) {
+            const auto old = find(before, ep);
+            const bool arrived = old == before.end() ||
+                std::find(removed, removed + count, ep.endpoint_hash) != removed + count;
+            if (arrived) changes.arrived.push_back(ep.id);
+            if (arrived || overflow || old->sample_rate_hz != ep.sample_rate_hz ||
+                old->channels != ep.channels || old->bits_per_sample != ep.bits_per_sample) {
+                changes.invalidated.push_back(ep.id);
             }
         }
-        out_snapshot.all_mics_muted = all_muted;
-    } else {
-        out_snapshot.all_mics_muted = false;
-    }
+    };
+    compare(previous.render_endpoints, current.render_endpoints);
+    compare(previous.capture_endpoints, current.capture_endpoints);
+    return changes;
+}
 
-    // Sessions across render + capture endpoints
-    std::vector<std::vector<detail::ComPtr<IAudioMeterInformation>>> app_meters;
-    hr = EnumerateFlowSessions(DataFlow::Render, out_snapshot.apps, app_meters);
-    if (FAILED(hr)) {
-        return hr;
-    }
-    hr = EnumerateFlowSessions(DataFlow::Capture, out_snapshot.apps, app_meters);
-    if (FAILED(hr)) {
-        return hr;
-    }
-
+void AudioTopology::FinalizeAppsSnapshot(
+    AudioSnapshot&                                                    out_snapshot,
+    std::vector<std::vector<detail::ComPtr<IAudioMeterInformation>>>& app_meters,
+    uint32_t&                                                         next_peak_slot,
+    policy::AudioPolicyConfig&                                        app_policy) noexcept
+{
     // Query persisted routes via AudioPolicyConfig and assign app peak slots
     uint32_t active_count = 0u;
     for (size_t i = 0; i < out_snapshot.apps.size(); ++i) {
@@ -1047,8 +1066,250 @@ HRESULT AudioTopology::RebuildSnapshot(
             if (na.size() != nb.size()) return na.size() < nb.size();
             return a.pid < b.pid;
         });
+}
 
-    DetectChangedEndpoints(out_snapshot, out_changed_endpoint_ids);
+HRESULT AudioTopology::RebuildSnapshot(
+    AudioSnapshot&             out_snapshot,
+    policy::AudioPolicyConfig& app_policy) noexcept
+{
+    SR_ASSERT_NOT_RT_THREAD();
+
+    if (!enumerator_) {
+        const HRESULT hr_rec = Recover();
+        if (FAILED(hr_rec)) {
+            return hr_rec;
+        }
+    }
+
+    UnregisterAllWatches();
+    meter_slots_.clear();
+    endpoint_meter_count_   = 0u;
+    endpoint_peak_slots_    = 0u;
+    active_meterable_count_ = 0u;
+
+    uint32_t next_peak_slot = 0u;
+
+    HRESULT hr = EnumerateFlowEndpoints(
+        DataFlow::Render,
+        out_snapshot.render_endpoints,
+        out_snapshot.default_render_id,
+        next_peak_slot);
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    hr = EnumerateFlowEndpoints(
+        DataFlow::Capture,
+        out_snapshot.capture_endpoints,
+        out_snapshot.default_capture_id,
+        next_peak_slot);
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    endpoint_meter_count_ = meter_slots_.size();
+    endpoint_peak_slots_  = next_peak_slot;
+
+    // Global mic state
+    out_snapshot.any_mic_present = !out_snapshot.capture_endpoints.empty();
+    if (out_snapshot.any_mic_present) {
+        bool all_muted = true;
+        for (const auto& cap : out_snapshot.capture_endpoints) {
+            if (!cap.muted) {
+                all_muted = false;
+                break;
+            }
+        }
+        out_snapshot.all_mics_muted = all_muted;
+    } else {
+        out_snapshot.all_mics_muted = false;
+    }
+
+    // Sessions across render + capture endpoints (deduplicated per PID within this rebuild)
+    std::vector<std::vector<detail::ComPtr<IAudioMeterInformation>>> app_meters;
+    std::vector<PassPidCacheEntry> pass_pid_cache;
+    pass_pid_cache.reserve(24u);
+
+    hr = EnumerateFlowSessions(DataFlow::Render, out_snapshot.apps, app_meters, pass_pid_cache);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    hr = EnumerateFlowSessions(DataFlow::Capture, out_snapshot.apps, app_meters, pass_pid_cache);
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    FinalizeAppsSnapshot(out_snapshot, app_meters, next_peak_slot, app_policy);
+    return S_OK;
+}
+
+HRESULT AudioTopology::RefreshVolumesFast(AudioSnapshot& snap) noexcept {
+    SR_ASSERT_NOT_RT_THREAD();
+    if (!enumerator_ || endpoint_controls_.empty()) {
+        return AUDCLNT_E_DEVICE_INVALIDATED;
+    }
+
+    auto refresh_endpoints = [&](std::vector<EndpointInfo>& list, DataFlow flow) noexcept -> HRESULT {
+        for (auto& ep : list) {
+            const EndpointControlEntry* ctrl = nullptr;
+            for (const auto& c : endpoint_controls_) {
+                if (c.flow == flow && c.endpoint_hash == ep.endpoint_hash &&
+                    detail::WideEqualsInsensitive(c.id, ep.id)) {
+                    ctrl = &c;
+                    break;
+                }
+            }
+            if (!ctrl) {
+                return AUDCLNT_E_DEVICE_INVALIDATED;
+            }
+            if (!ctrl->volume) {
+                continue;
+            }
+            float scalar = ep.volume_scalar;
+            HRESULT hr = ctrl->volume->GetMasterVolumeLevelScalar(&scalar);
+            if (FAILED(hr)) {
+                return hr;
+            }
+            BOOL muted = ep.muted ? TRUE : FALSE;
+            hr = ctrl->volume->GetMute(&muted);
+            if (FAILED(hr)) {
+                return hr;
+            }
+            ep.volume_scalar = ClampScalar(scalar);
+            ep.muted         = (muted != FALSE);
+        }
+        return S_OK;
+    };
+
+    HRESULT hr = refresh_endpoints(snap.render_endpoints, DataFlow::Render);
+    if (FAILED(hr)) return hr;
+
+    hr = refresh_endpoints(snap.capture_endpoints, DataFlow::Capture);
+    if (FAILED(hr)) return hr;
+
+    snap.any_mic_present = !snap.capture_endpoints.empty();
+    if (snap.any_mic_present) {
+        bool all_muted = true;
+        for (const auto& cap : snap.capture_endpoints) {
+            if (!cap.muted) {
+                all_muted = false;
+                break;
+            }
+        }
+        snap.all_mics_muted = all_muted;
+    } else {
+        snap.all_mics_muted = false;
+    }
+
+    for (auto& app : snap.apps) {
+        auto refresh_flow = [&](DataFlow flow, float& out_vol, bool& out_muted) noexcept -> HRESULT {
+            const SessionControlBinding* chosen = nullptr;
+            for (const auto& s : session_controls_) {
+                if (s.flow != flow || !s.simple_volume) continue;
+                const bool match = app.is_system_sounds ? s.is_system_sounds : (!s.is_system_sounds && s.pid == app.pid);
+                if (!match) continue;
+                if (!chosen || (s.is_active && !chosen->is_active)) {
+                    chosen = &s;
+                    if (s.is_active) break;
+                }
+            }
+            if (!chosen) return S_OK;
+            float v = out_vol;
+            HRESULT shr = chosen->simple_volume->GetMasterVolume(&v);
+            if (FAILED(shr)) return shr;
+            BOOL m = out_muted ? TRUE : FALSE;
+            shr = chosen->simple_volume->GetMute(&m);
+            if (FAILED(shr)) return shr;
+            out_vol   = ClampScalar(v);
+            out_muted = (m != FALSE);
+            return S_OK;
+        };
+
+        if (app.has_render_session) {
+            hr = refresh_flow(DataFlow::Render, app.render_volume, app.render_muted);
+            if (FAILED(hr)) return hr;
+        }
+        if (app.has_capture_session) {
+            hr = refresh_flow(DataFlow::Capture, app.capture_volume, app.capture_muted);
+            if (FAILED(hr)) return hr;
+        }
+    }
+
+    return S_OK;
+}
+
+HRESULT AudioTopology::RebuildSessionsFast(
+    const AudioSnapshot&       previous,
+    AudioSnapshot&             out_snapshot,
+    policy::AudioPolicyConfig& app_policy,
+    bool                       refresh_endpoint_volumes) noexcept
+{
+    SR_ASSERT_NOT_RT_THREAD();
+    if (!enumerator_ || endpoint_controls_.empty()) {
+        return AUDCLNT_E_DEVICE_INVALIDATED;
+    }
+
+    out_snapshot.render_endpoints   = previous.render_endpoints;
+    out_snapshot.capture_endpoints  = previous.capture_endpoints;
+    out_snapshot.default_render_id  = previous.default_render_id;
+    out_snapshot.default_capture_id = previous.default_capture_id;
+    out_snapshot.any_mic_present    = previous.any_mic_present;
+    out_snapshot.all_mics_muted     = previous.all_mics_muted;
+
+    if (refresh_endpoint_volumes) {
+        auto refresh_ep = [&](std::vector<EndpointInfo>& list, DataFlow flow) noexcept -> HRESULT {
+            for (auto& ep : list) {
+                for (const auto& c : endpoint_controls_) {
+                    if (c.flow == flow && c.endpoint_hash == ep.endpoint_hash &&
+                        detail::WideEqualsInsensitive(c.id, ep.id)) {
+                        if (c.volume) {
+                            float scalar = ep.volume_scalar;
+                            HRESULT hr = c.volume->GetMasterVolumeLevelScalar(&scalar);
+                            if (FAILED(hr)) return hr;
+                            BOOL muted = ep.muted ? TRUE : FALSE;
+                            hr = c.volume->GetMute(&muted);
+                            if (FAILED(hr)) return hr;
+                            ep.volume_scalar = ClampScalar(scalar);
+                            ep.muted         = (muted != FALSE);
+                        }
+                        break;
+                    }
+                }
+            }
+            return S_OK;
+        };
+        HRESULT hr = refresh_ep(out_snapshot.render_endpoints, DataFlow::Render);
+        if (FAILED(hr)) return hr;
+        hr = refresh_ep(out_snapshot.capture_endpoints, DataFlow::Capture);
+        if (FAILED(hr)) return hr;
+        if (out_snapshot.any_mic_present) {
+            bool all_muted = true;
+            for (const auto& cap : out_snapshot.capture_endpoints) {
+                if (!cap.muted) { all_muted = false; break; }
+            }
+            out_snapshot.all_mics_muted = all_muted;
+        }
+    }
+
+    // Preserve endpoint_controls_, endpoint COM watches, and endpoint meters; rebuild only sessions.
+    UnregisterSessionEventWatches(false);
+    session_controls_.clear();
+    if (meter_slots_.size() > endpoint_meter_count_) {
+        meter_slots_.resize(endpoint_meter_count_);
+    }
+    active_meterable_count_ = 0u;
+
+    std::vector<std::vector<detail::ComPtr<IAudioMeterInformation>>> app_meters;
+    std::vector<PassPidCacheEntry> pass_pid_cache;
+    pass_pid_cache.reserve(24u);
+
+    HRESULT hr = EnumerateFlowSessions(DataFlow::Render, out_snapshot.apps, app_meters, pass_pid_cache);
+    if (FAILED(hr)) return hr;
+    hr = EnumerateFlowSessions(DataFlow::Capture, out_snapshot.apps, app_meters, pass_pid_cache);
+    if (FAILED(hr)) return hr;
+
+    uint32_t next_peak_slot = endpoint_peak_slots_;
+    FinalizeAppsSnapshot(out_snapshot, app_meters, next_peak_slot, app_policy);
     return S_OK;
 }
 
@@ -1100,9 +1361,14 @@ HRESULT AudioTopology::SetEndpointVolume(
     }
 
     if (mute_op != MuteOp::Unchanged) {
-        BOOL cur_muted = FALSE;
-        (void)ep_vol->GetMute(&cur_muted);
-        const bool target_mute = ComputeTargetMute(mute_op, cur_muted != FALSE);
+        bool target_mute = false;
+        if (mute_op == MuteOp::Toggle) {
+            BOOL cur_muted = FALSE;
+            (void)ep_vol->GetMute(&cur_muted);
+            target_mute = (cur_muted == FALSE);
+        } else {
+            target_mute = (mute_op == MuteOp::Mute);
+        }
         hr = ep_vol->SetMute(target_mute ? TRUE : FALSE, &detail::kSonicRouteEventContextGuid);
         if (FAILED(hr)) {
             return hr;
@@ -1140,6 +1406,7 @@ HRESULT AudioTopology::SetAppVolume(
     // Determine reference mute state for Toggle so all sessions of this PID stay synchronized
     bool target_mute_computed = false;
     bool target_mute_value    = false;
+    ISimpleAudioVolume* readback_vol = nullptr;
 
     for (const auto& s : session_controls_) {
         if (s.flow != flow || !s.simple_volume) {
@@ -1163,9 +1430,13 @@ HRESULT AudioTopology::SetAppVolume(
 
         if (mute_op != MuteOp::Unchanged) {
             if (!target_mute_computed) {
-                BOOL cur_m = FALSE;
-                (void)s.simple_volume->GetMute(&cur_m);
-                target_mute_value    = ComputeTargetMute(mute_op, cur_m != FALSE);
+                if (mute_op == MuteOp::Toggle) {
+                    BOOL cur_m = FALSE;
+                    (void)s.simple_volume->GetMute(&cur_m);
+                    target_mute_value = (cur_m == FALSE);
+                } else {
+                    target_mute_value = (mute_op == MuteOp::Mute);
+                }
                 target_mute_computed = true;
             }
             const HRESULT hr = s.simple_volume->SetMute(target_mute_value ? TRUE : FALSE, &detail::kSonicRouteEventContextGuid);
@@ -1175,18 +1446,23 @@ HRESULT AudioTopology::SetAppVolume(
             }
         }
 
-        float actual_s = 0.0f;
-        if (SUCCEEDED(s.simple_volume->GetMasterVolume(&actual_s))) {
-            out_actual_scalar = ClampScalar(actual_s);
-        }
-        BOOL actual_m = FALSE;
-        if (SUCCEEDED(s.simple_volume->GetMute(&actual_m))) {
-            out_actual_muted = (actual_m != FALSE);
+        if (!readback_vol || s.is_active) {
+            readback_vol = s.simple_volume.Get();
         }
     }
 
     if (!found) {
         return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    }
+    if (readback_vol) {
+        float actual_s = 0.0f;
+        if (SUCCEEDED(readback_vol->GetMasterVolume(&actual_s))) {
+            out_actual_scalar = ClampScalar(actual_s);
+        }
+        BOOL actual_m = FALSE;
+        if (SUCCEEDED(readback_vol->GetMute(&actual_m))) {
+            out_actual_muted = (actual_m != FALSE);
+        }
     }
     return last_err;
 }
@@ -1242,14 +1518,14 @@ HRESULT AudioTopology::SetGlobalMicMute(MuteOp mute_op, bool& out_all_muted) noe
     return first_err;
 }
 
-bool AudioTopology::SamplePeaks(std::atomic<float>* peaks_out, uint32_t max_slots, bool& out_has_signal) noexcept {
+HRESULT AudioTopology::SamplePeaks(std::atomic<float>* peaks_out, uint32_t max_slots, bool& out_has_signal) noexcept {
     SR_ASSERT_NOT_RT_THREAD();
     out_has_signal = false;
     if (!peaks_out || max_slots == 0u) {
-        return true;
+        return S_OK;
     }
 
-    bool ok = true;
+    HRESULT fault = S_OK;
     for (const auto& binding : meter_slots_) {
         if (binding.slot >= max_slots) {
             continue;
@@ -1267,7 +1543,8 @@ bool AudioTopology::SamplePeaks(std::atomic<float>* peaks_out, uint32_t max_slot
                     max_peak = clamped;
                 }
             } else if (detail::IsAudioServiceFault(hr)) {
-                ok = false;
+                if (SUCCEEDED(fault) || fault == AUDCLNT_E_DEVICE_INVALIDATED ||
+                    fault == AUDCLNT_E_RESOURCES_INVALIDATED) fault = hr;
             }
         }
         peaks_out[binding.slot].store(max_peak, std::memory_order_relaxed);
@@ -1276,7 +1553,7 @@ bool AudioTopology::SamplePeaks(std::atomic<float>* peaks_out, uint32_t max_slot
         }
     }
 
-    return ok;
+    return fault;
 }
 
 } // namespace sr::audio::topology

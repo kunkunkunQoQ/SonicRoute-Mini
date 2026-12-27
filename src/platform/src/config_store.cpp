@@ -361,9 +361,7 @@ void ConfigStore::Initialize(std::wstring config_path, uint32_t debounce_ms) noe
 }
 
 void ConfigStore::Shutdown() noexcept {
-    // Synchronously flush any pending unblocked mutation before tearing down the worker
-    (void)FlushNow(false);
-
+    // Stop and join the background worker first so no concurrent flush/mutation races shutdown.
     HANDLE thread_to_join = nullptr;
     {
         SrwExclusiveGuard guard(lock_);
@@ -374,6 +372,14 @@ void ConfigStore::Shutdown() noexcept {
     if (thread_to_join != nullptr) {
         ::WaitForSingleObject(thread_to_join, INFINITE);
         ::CloseHandle(thread_to_join);
+    }
+
+    // Synchronously flush any pending unblocked mutation safely inside noexcept.
+    try {
+        (void)FlushNow(false);
+    } catch (...) {
+        SrwExclusiveGuard guard(lock_);
+        last_write_error_ = ERROR_OUTOFMEMORY;
     }
 }
 
@@ -579,9 +585,9 @@ void ConfigStore::SaverLoop() noexcept {
         try {
             (void)FlushNow(false);
         } catch (...) {
-            // Never propagate C++ exceptions across Win32 thread entry boundary
+            // Never propagate C++ exceptions across Win32 thread entry boundary.
+            // Only clear dirty_ if no newer mutation arrived while FlushNow was running.
             SrwExclusiveGuard guard(lock_);
-            dirty_ = false;
             last_write_error_ = ERROR_OUTOFMEMORY;
         }
     }

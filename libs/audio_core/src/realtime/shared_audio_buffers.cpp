@@ -74,7 +74,8 @@ bool InspectWaveFormat(
     uint16_t&           out_bits,
     bool&               out_is_float32,
     bool&               out_is_pcm16) noexcept {
-    if (!fmt || fmt->nSamplesPerSec < 8000u || fmt->nSamplesPerSec > 96000u) {
+    if (!fmt || fmt->nSamplesPerSec < 8000u || fmt->nSamplesPerSec > 192000u ||
+        fmt->nBlockAlign != fmt->nChannels * (fmt->wBitsPerSample / 8u)) {
         return false;
     }
 
@@ -95,7 +96,7 @@ bool InspectWaveFormat(
     }
 
     const uint16_t ch = fmt->nChannels;
-    if (ch == 2u && (is_f32 || is_i16)) {
+    if ((ch == 1u || ch == 2u) && (is_f32 || is_i16)) {
         out_sr         = fmt->nSamplesPerSec;
         out_ch         = ch;
         out_bits       = fmt->wBitsPerSample;
@@ -300,17 +301,31 @@ SharedRenderInitResult InitializeSharedRenderClient(
                 if (SUCCEEDED(hr)) {
                     if (render_event != nullptr) {
                         hr = client->SetEventHandle(render_event);
+                        if (FAILED(hr)) {
+                            result.hr = hr;
+                            result.retry_without_event = true;
+                            return result;
+                        }
                     }
                     if (SUCCEEDED(hr)) {
                         UINT32 buf_frames = 0u;
-                        if (SUCCEEDED(client->GetBufferSize(&buf_frames)) && buf_frames > 0u) {
+                        hr = client->GetBufferSize(&buf_frames);
+                        if (SUCCEEDED(hr) && buf_frames > 0u) {
                             const bool short_ok = VerifyShortPeriodLoopback(client, endpoint_id, period, default_frames);
+                            if (!short_ok) {
+                                // ProbeVerdict::Failed is now cached for this endpoint; request caller
+                                // to re-open a fresh IAudioClient so it initializes cleanly at default_frames.
+                                result.hr                    = E_FAIL;
+                                result.short_period_degraded = true;
+                                result.retry_default_period  = true;
+                                return result;
+                            }
                             result.hr                    = S_OK;
                             result.buffer_frames         = buf_frames;
                             result.period_frames         = period;
                             result.used_audio_client3    = true;
                             result.used_event_callback   = (render_event != nullptr);
-                            result.short_period_degraded = (!short_ok) || (period >= default_frames && allow_short && min_frames < default_frames);
+                            result.short_period_degraded = (period >= default_frames && allow_short && min_frames < default_frames);
 
                             REFERENCE_TIME lat_hns = 0;
                             double lat_ms          = (static_cast<double>(buf_frames) * 1000.0) / static_cast<double>(fmt->nSamplesPerSec);
@@ -320,10 +335,13 @@ SharedRenderInitResult InitializeSharedRenderClient(
                             result.latency_ms = lat_ms;
                             return result;
                         }
+                        result.hr = FAILED(hr) ? hr : E_FAIL;
+                        return result;
                     }
                 }
                 if (hr == AUDCLNT_E_ALREADY_INITIALIZED) {
-                    break;
+                    result.hr = hr;
+                    return result;
                 }
             }
         }
@@ -341,6 +359,7 @@ SharedRenderInitResult InitializeSharedRenderClient(
     } else if (SUCCEEDED(hr)) {
         if (render_event != nullptr) {
             hr = client->SetEventHandle(render_event);
+            result.retry_without_event = FAILED(hr);
         }
         result.used_event_callback = (render_event != nullptr) && SUCCEEDED(hr);
     }
@@ -349,14 +368,20 @@ SharedRenderInitResult InitializeSharedRenderClient(
     result.short_period_degraded = true;
     if (SUCCEEDED(hr)) {
         UINT32 buf_frames = 0u;
-        if (SUCCEEDED(client->GetBufferSize(&buf_frames))) {
-            result.buffer_frames = buf_frames;
+        hr = client->GetBufferSize(&buf_frames);
+        if (FAILED(hr) || !buf_frames) {
+            result.hr = FAILED(hr) ? hr : E_FAIL;
+            return result;
         }
+        result.buffer_frames = buf_frames;
         REFERENCE_TIME def_hns = 0;
         REFERENCE_TIME min_hns = 0;
         if (SUCCEEDED(client->GetDevicePeriod(&def_hns, &min_hns)) && def_hns > 0) {
             result.period_frames = static_cast<uint32_t>((static_cast<double>(def_hns) * 1.0e-7) *
                                                          static_cast<double>(fmt->nSamplesPerSec) + 0.5);
+            result.default_period_frames = result.period_frames;
+        } else {
+            result.period_frames         = (buf_frames > 1u) ? (buf_frames / 2u) : 1u;
             result.default_period_frames = result.period_frames;
         }
         REFERENCE_TIME lat_hns = 0;
@@ -372,9 +397,6 @@ SharedRenderInitResult InitializeSharedRenderClient(
 }
 
 void InvalidateEndpointProbeCache(std::wstring_view endpoint_id) noexcept {
-    if (endpoint_id.empty()) {
-        return;
-    }
     const uint64_t hash = HashEndpointView(endpoint_id);
     AcquireSRWLockExclusive(&g_probe_lock);
     for (size_t i = 0; i < g_probe_cache.size(); ++i) {

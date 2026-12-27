@@ -1,4 +1,5 @@
 #include "audio_timing.hpp"
+#include "rt_param_block.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -16,7 +17,7 @@ std::atomic<int64_t> g_qpc_freq{0};
 } // namespace
 
 int64_t QpcFrequency() noexcept {
-    int64_t f = g_qpc_freq.load(std::memory_order_acquire);
+    int64_t f = g_qpc_freq.load(std::memory_order_relaxed);
     if (f > 0) {
         return f;
     }
@@ -26,7 +27,7 @@ int64_t QpcFrequency() noexcept {
     } else {
         f = 10000000LL;
     }
-    g_qpc_freq.store(f, std::memory_order_release);
+    g_qpc_freq.store(f, std::memory_order_relaxed);
     return f;
 }
 
@@ -143,13 +144,25 @@ bool AudioClockReader::UpdateFromClock(
         return false;
     }
 
-    // Use monotonic QPC ticks directly so wall delta matches QpcFrequency()
-    return UpdateRaw(pos, cached_freq_, QpcNow(), out_elapsed_device_ms, out_elapsed_wall_ms);
+    // Prefer the driver-synchronized QPC timestamp (100-ns units -> QPC ticks) when provided.
+    int64_t qpc_ticks = 0;
+    if (qpc_100 > 0u) {
+        const uint64_t freq = static_cast<uint64_t>(QpcFrequency());
+        const uint64_t secs = qpc_100 / 10000000ULL;
+        const uint64_t rem  = qpc_100 % 10000000ULL;
+        qpc_ticks = static_cast<int64_t>(secs * freq + (rem * freq) / 10000000ULL);
+    } else {
+        qpc_ticks = QpcNow();
+    }
+
+    return UpdateRaw(pos, cached_freq_, qpc_ticks, out_elapsed_device_ms, out_elapsed_wall_ms);
 }
 
 void AudioDriftController::Reset() noexcept {
-    integral_ = 0.0;
-    ratio_    = 1.0;
+    filtered_err_ms_ = 0.0;
+    has_filter_      = false;
+    integral_        = 0.0;
+    ratio_           = 1.0;
 }
 
 double AudioDriftController::Update(double measured_buffer_ms, double target_buffer_ms, double dt_sec) noexcept {
@@ -157,9 +170,26 @@ double AudioDriftController::Update(double measured_buffer_ms, double target_buf
         dt_sec = 0.01;
     }
 
-    // Positive error -> buffer fuller than target -> consume slightly faster (> 1.0)
-    const double err_ms   = measured_buffer_ms - target_buffer_ms;
-    const bool fast_mode  = std::fabs(err_ms) >= kFastErrorMs;
+    // Positive error -> buffer fuller than target -> consume slightly faster (> 1.0).
+    // Low-pass filter error to suppress 100 Hz capture-vs-render beat sawtooth (~10 ms p-p)
+    // and apply a +/-1 ms deadband so steady-state pitch remains rock-solid.
+    const double raw_err_ms = measured_buffer_ms - target_buffer_ms;
+    if (!has_filter_) {
+        filtered_err_ms_ = raw_err_ms;
+        has_filter_      = true;
+    } else {
+        const double alpha = dt_sec / (kEmaTauSec + dt_sec);
+        filtered_err_ms_ += alpha * (raw_err_ms - filtered_err_ms_);
+    }
+
+    double err_ms = 0.0;
+    if (filtered_err_ms_ > kDeadbandMs) {
+        err_ms = filtered_err_ms_ - kDeadbandMs;
+    } else if (filtered_err_ms_ < -kDeadbandMs) {
+        err_ms = filtered_err_ms_ + kDeadbandMs;
+    }
+
+    const bool fast_mode  = std::fabs(filtered_err_ms_) >= kFastErrorMs;
     const double max_dev  = fast_mode ? kMaxFastDeviation : kMaxNormalDeviation;
 
     constexpr double kKp = 0.00022; // 0.22% per 10 ms error
@@ -207,6 +237,7 @@ MirrorSyncCluster::MirrorSyncCluster(uint32_t spread_ms) noexcept
 void MirrorSyncCluster::SetSpreadMs(uint32_t spread_ms) noexcept {
     AcquireSRWLockExclusive(&lock_);
     spread_ms_ = (spread_ms > kMaxSpreadMs) ? kMaxSpreadMs : spread_ms;
+    PublishLeadsLocked();
     ReleaseSRWLockExclusive(&lock_);
 }
 
@@ -217,7 +248,8 @@ uint32_t MirrorSyncCluster::SpreadMs() const noexcept {
     return v;
 }
 
-void MirrorSyncCluster::RegisterSink(uint64_t sink_id, double latency_ms, uint32_t sample_rate_hz) noexcept {
+void MirrorSyncCluster::RegisterSink(uint64_t sink_id, double latency_ms, uint32_t sample_rate_hz,
+                                     RtParamBlock* params) noexcept {
     if (latency_ms < 0.0) {
         latency_ms = 0.0;
     }
@@ -230,11 +262,14 @@ void MirrorSyncCluster::RegisterSink(uint64_t sink_id, double latency_ms, uint32
         if (e.sink_id == sink_id) {
             e.latency_ms     = latency_ms;
             e.sample_rate_hz = sample_rate_hz;
+            e.params         = params;
+            PublishLeadsLocked();
             ReleaseSRWLockExclusive(&lock_);
             return;
         }
     }
-    entries_.push_back(SinkEntry{sink_id, latency_ms, sample_rate_hz});
+    entries_.push_back(SinkEntry{sink_id, latency_ms, sample_rate_hz, params});
+    PublishLeadsLocked();
     ReleaseSRWLockExclusive(&lock_);
 }
 
@@ -246,6 +281,7 @@ void MirrorSyncCluster::UpdateSinkLatency(uint64_t sink_id, double latency_ms) n
     for (auto& e : entries_) {
         if (e.sink_id == sink_id) {
             e.latency_ms = latency_ms;
+            PublishLeadsLocked();
             break;
         }
     }
@@ -258,6 +294,7 @@ void MirrorSyncCluster::UnregisterSink(uint64_t sink_id) noexcept {
         if (entries_[i].sink_id == sink_id) {
             entries_[i] = entries_.back();
             entries_.pop_back();
+            PublishLeadsLocked();
             break;
         }
     }
@@ -266,8 +303,19 @@ void MirrorSyncCluster::UnregisterSink(uint64_t sink_id) noexcept {
 
 uint16_t MirrorSyncCluster::ComputeLeadFrames(uint64_t sink_id) const noexcept {
     AcquireSRWLockShared(&lock_);
+    const uint16_t lead = ComputeLeadLocked(sink_id);
+    ReleaseSRWLockShared(&lock_);
+    return lead;
+}
+
+void MirrorSyncCluster::PublishLeadsLocked() noexcept {
+    for (const auto& e : entries_) {
+        if (e.params) e.params->UpdateLeadFrames(ComputeLeadLocked(e.sink_id));
+    }
+}
+
+uint16_t MirrorSyncCluster::ComputeLeadLocked(uint64_t sink_id) const noexcept {
     if (entries_.size() <= 1u || spread_ms_ == 0u) {
-        ReleaseSRWLockShared(&lock_);
         return 0u;
     }
 
@@ -291,7 +339,6 @@ uint16_t MirrorSyncCluster::ComputeLeadFrames(uint64_t sink_id) const noexcept {
         }
     }
     const double spread = static_cast<double>(spread_ms_);
-    ReleaseSRWLockShared(&lock_);
 
     if (!found) {
         return 0u;

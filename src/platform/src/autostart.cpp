@@ -6,8 +6,35 @@ namespace sr::platform {
 
 namespace {
 
-inline constexpr wchar_t kRunSubKey[]    = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-inline constexpr wchar_t kRunValueName[] = L"SonicRouteMini";
+inline constexpr wchar_t kRunSubKey[]             = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+inline constexpr wchar_t kStartupApprovedRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+inline constexpr wchar_t kRunValueName[]          = L"SonicRouteMini";
+
+bool IsDisabledByStartupApproved() noexcept {
+    BYTE data[16]{};
+    DWORD bytes = sizeof(data);
+    const LSTATUS st = ::RegGetValueW(
+        HKEY_CURRENT_USER,
+        kStartupApprovedRunKey,
+        kRunValueName,
+        RRF_RT_REG_BINARY,
+        nullptr,
+        data,
+        &bytes);
+    if (st != ERROR_SUCCESS || bytes < 1u) {
+        return false;
+    }
+    // Windows 10/11 Task Manager / Settings sets odd first byte (e.g. 0x03) when disabled,
+    // and even first byte (e.g. 0x02 / 0x06) when enabled.
+    return (data[0] & 0x01u) != 0u;
+}
+
+void ClearStartupApprovedOverride() noexcept {
+    UniqueRegKey key;
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER, kStartupApprovedRunKey, 0, KEY_SET_VALUE, key.Put()) == ERROR_SUCCESS) {
+        (void)::RegDeleteValueW(key.Get(), kRunValueName);
+    }
+}
 
 std::wstring_view ExtractExePathFromCommandLine(std::wstring_view cmd) noexcept {
     while (!cmd.empty() && (cmd.front() == L' ' || cmd.front() == L'\t')) {
@@ -46,26 +73,34 @@ bool IsAutostartEnabled() noexcept {
             return false;
         }
 
-        UniqueRegKey key;
-        if (::RegOpenKeyExW(HKEY_CURRENT_USER, kRunSubKey, 0, KEY_QUERY_VALUE, key.Put()) != ERROR_SUCCESS) {
+        if (IsDisabledByStartupApproved()) {
             return false;
         }
 
-        DWORD type = 0;
+        // RegGetValueW with RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ (without RRF_NOEXPAND)
+        // automatically expands REG_EXPAND_SZ and guarantees NUL termination.
         DWORD bytes = 0;
-        LSTATUS st = ::RegQueryValueExW(key.Get(), kRunValueName, nullptr, &type, nullptr, &bytes);
-        if (st != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t)) {
+        LSTATUS st = ::RegGetValueW(
+            HKEY_CURRENT_USER,
+            kRunSubKey,
+            kRunValueName,
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            nullptr,
+            nullptr,
+            &bytes);
+        if (st != ERROR_SUCCESS || bytes < sizeof(wchar_t)) {
             return false;
         }
 
         std::wstring value(static_cast<size_t>(bytes / sizeof(wchar_t)) + 1u, L'\0');
         DWORD buf_bytes = static_cast<DWORD>(value.size() * sizeof(wchar_t));
-        st = ::RegQueryValueExW(
-            key.Get(),
+        st = ::RegGetValueW(
+            HKEY_CURRENT_USER,
+            kRunSubKey,
             kRunValueName,
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
             nullptr,
-            &type,
-            reinterpret_cast<BYTE*>(value.data()),
+            value.data(),
             &buf_bytes);
         if (st != ERROR_SUCCESS) {
             return false;
@@ -145,6 +180,7 @@ bool SetAutostartEnabled(bool enable, DWORD* out_win32_error) noexcept {
             if (out_win32_error) *out_win32_error = static_cast<DWORD>(set_st);
             return false;
         }
+        ClearStartupApprovedOverride();
         return true;
     } catch (...) {
         if (out_win32_error) *out_win32_error = ERROR_OUTOFMEMORY;

@@ -69,12 +69,20 @@ HRESULT PolicyConfig::SetDefaultDeviceAtomic(
 
     const EDataFlow eflow = (flow == DataFlow::Capture) ? eCapture : eRender;
 
-    // Capture current defaults for atomic rollback
+    // Capture current defaults for atomic rollback (skip eMultimedia query when include_comms == false)
     const std::wstring prev_console    = QueryCurrentDefaultId(enumerator, eflow, eConsole);
-    const std::wstring prev_multimedia = QueryCurrentDefaultId(enumerator, eflow, eMultimedia);
+    const std::wstring prev_multimedia = include_comms
+        ? QueryCurrentDefaultId(enumerator, eflow, eMultimedia)
+        : std::wstring{};
 
-    // Step 1: eConsole
+    // Step 1: eConsole (retry once on stale proxy fault before any state has been mutated)
     hr = policy_->SetDefaultEndpoint(short_id.c_str(), eConsole);
+    if (FAILED(hr) && detail::IsAudioServiceFault(hr)) {
+        Reset();
+        if (SUCCEEDED(EnsureInitialized())) {
+            hr = policy_->SetDefaultEndpoint(short_id.c_str(), eConsole);
+        }
+    }
     if (FAILED(hr)) {
         if (detail::IsAudioServiceFault(hr)) {
             Reset();

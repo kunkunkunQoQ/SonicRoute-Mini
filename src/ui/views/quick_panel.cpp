@@ -1,4 +1,5 @@
 #include "views/quick_panel.hpp"
+#include "views/device_targets.hpp"
 
 #include "sr_platform/i18n.hpp"
 
@@ -9,7 +10,7 @@
 #include <cstdio>
 
 #ifndef SR_MINI_VERSION_STRING
-#define SR_MINI_VERSION_STRING "1.0.0"
+#define SR_MINI_VERSION_STRING "1.01"
 #endif
 
 namespace sr::ui {
@@ -130,7 +131,9 @@ RECT ComputeTaskbarAnchoredRect(
     // Custom uses primary-monitor DIP coordinates clamped strictly into the target monitor's work area.
     int px = 0;
     int py = 0;
-    const bool is_custom = (pos_mode == 1 && custom_x_dip >= 0 && custom_y_dip >= 0);
+    // Allow negative virtual-screen coordinates for monitors left of / above primary.
+    // Treat legacy (-1, -1) with pos_mode == 1 as unset so reset configs behave cleanly.
+    const bool is_custom = (pos_mode == 1 && !(custom_x_dip == -1 && custom_y_dip == -1));
     if (is_custom) {
         const float primary_scale = PrimaryMonitorDpiScale();
         px = static_cast<int>(std::lround(static_cast<float>(custom_x_dip) * primary_scale));
@@ -190,6 +193,14 @@ void QuickPanel::SyncState(
     bool                            device_panel_open,
     bool                            settings_panel_open,
     bool                            combo_popup_open) noexcept {
+    if (RenderTargetsChanged(snap_.Get(), snap.Get()) || cfg_.hidden_device_ids != cfg.hidden_device_ids) {
+        hits_.Clear();
+        has_pressed_ = false;
+        show_focus_ = false;
+        if (drag_.dragging && drag_.is_master && (!snap || !WideEqCI(drag_.endpoint_id, snap->default_render_id))) {
+            OnLButtonUp(0, 0, 0);
+        }
+    }
     snap_                = std::move(snap);
     cfg_                 = cfg;
     pal_                 = pal;
@@ -197,6 +208,36 @@ void QuickPanel::SyncState(
     device_panel_open_   = device_panel_open;
     settings_panel_open_ = settings_panel_open;
     combo_popup_open_    = combo_popup_open;
+
+    // Prune smooth_peaks_ for exited PIDs and clear expanded_pid_ if the app exited.
+    if (!snap_) {
+        smooth_peaks_.clear();
+        expanded_pid_   = 0;
+        collapsing_pid_ = 0;
+        expand_animating_ = false;
+    } else {
+        auto has_pid = [&](uint32_t pid) noexcept -> bool {
+            for (const auto& app : snap_->apps) {
+                if (app.pid == pid) return true;
+            }
+            return false;
+        };
+        if (expanded_pid_ != 0u && !has_pid(expanded_pid_)) {
+            expanded_pid_ = 0u;
+        }
+        if (collapsing_pid_ != 0u && !has_pid(collapsing_pid_)) {
+            collapsing_pid_ = 0u;
+        }
+        if (!smooth_peaks_.empty()) {
+            smooth_peaks_.erase(
+                std::remove_if(smooth_peaks_.begin(), smooth_peaks_.end(), [&](const SmoothPeakEntry& e) {
+                    if (e.key == 0u) return false; // key 0 = master endpoint peak
+                    return !has_pid(e.key);
+                }),
+                smooth_peaks_.end());
+        }
+    }
+
     InvalidateRender();
 }
 
@@ -238,8 +279,8 @@ void QuickPanel::ShowAnchored(
         cfg.custom_x_dip,
         cfg.custom_y_dip,
         &mon_dpi);
-    dpi_           = mon_dpi;
-    last_frame_ms_ = ::GetTickCount64();
+    dpi_            = mon_dpi;
+    last_frame_qpc_ = QueryQpcNow();
 
     pal_ = BuildThemePalette(cfg.theme_mode, cfg.accent_preset, backdrop_.backdrop_active, cfg.background_opacity, backdrop_.provides_window_fill);
     ShowAnimated(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, 0.0f, 16.0f, 190.0f, activate);
@@ -456,21 +497,18 @@ void QuickPanel::OnRender(PanelSurface& surf, GpuContext& gpu) noexcept {
     hits_.Clear();
     hits_.Reserve(112);
 
-    const ULONGLONG now = ::GetTickCount64();
-    const float dt_sec  = (last_frame_ms_ > 0 && now > last_frame_ms_)
-        ? std::clamp(static_cast<float>(now - last_frame_ms_) * 0.001f, 0.004f, 0.1f)
-        : 0.016f;
-    last_frame_ms_    = now;
-    any_peak_nonzero_ = false;
+    const float dt_sec = StepFrameDeltaSec(last_frame_qpc_);
+    any_peak_nonzero_  = false;
 
     if (expand_animating_) {
-        const float raw_t = static_cast<float>(now - expand_start_ms_) / std::max(1.0f, expand_duration_ms_);
+        const double elapsed_ms = static_cast<double>(QueryQpcNow() - expand_start_qpc_) / QueryQpcFreqMs();
+        const float raw_t = static_cast<float>(elapsed_ms / std::max(1.0, static_cast<double>(expand_duration_ms_)));
         if (raw_t >= 1.0f) {
             expand_progress_  = 1.0f;
             expand_animating_ = false;
             collapsing_pid_   = 0;
         } else {
-            expand_progress_ = EaseOutCubic(raw_t);
+            expand_progress_ = EaseOutCubic(std::clamp(raw_t, 0.0f, 1.0f));
         }
     }
 
@@ -1260,6 +1298,47 @@ void QuickPanel::OnLButtonDown(float x_dip, float y_dip, WPARAM /*keys*/) noexce
     InvalidateRender();
 }
 
+void QuickPanel::OnHidePanel() noexcept {
+    last_frame_qpc_ = 0;
+    has_pressed_    = false;
+    has_hover_      = false;
+    win_drag_       = WindowDragKind::None;
+    if (drag_.dragging) {
+        const bool was_master = drag_.is_master;
+        drag_.dragging = false;
+        if (was_master && cb_.on_end_endpoint_drag) {
+            cb_.on_end_endpoint_drag(cb_ctx_);
+        }
+    }
+}
+
+void QuickPanel::OnDpiChanged(float new_dpi) noexcept {
+    if (win_drag_ == WindowDragKind::MoveWindow && new_dpi > 0.0f) {
+        // Keep drag_start_rect_ width/height scaled to the new monitor's DPI so moving across
+        // mixed-DPI monitors never shrinks or bloats the panel back to the old monitor's pixels.
+        const float scale = new_dpi / 96.0f;
+        const float h_dip = std::clamp(static_cast<float>(cfg_.panel_height_dip), kMinHeightDip, kMaxHeightDip);
+        const int new_w_px = std::max(240, static_cast<int>(std::lround(kPanelWidthDip * scale)));
+        const int new_h_px = std::max(240, static_cast<int>(std::lround(h_dip * scale)));
+        drag_start_rect_.right  = drag_start_rect_.left + new_w_px;
+        drag_start_rect_.bottom = drag_start_rect_.top + new_h_px;
+    }
+}
+
+void QuickPanel::OnCaptureLost() noexcept {
+    has_pressed_ = false;
+    const auto prev_drag = win_drag_;
+    win_drag_ = WindowDragKind::None;
+    if ((prev_drag == WindowDragKind::ResizeTop || prev_drag == WindowDragKind::ResizeBottom) &&
+        hwnd_ != nullptr && cb_.on_height_committed) {
+        RECT cur_rc{};
+        ::GetWindowRect(hwnd_, &cur_rc);
+        const int h_dip = static_cast<int>(std::lround(PxToDip(cur_rc.bottom - cur_rc.top)));
+        cb_.on_height_committed(cb_ctx_, std::clamp(h_dip, static_cast<int>(kMinHeightDip), static_cast<int>(kMaxHeightDip)));
+    }
+    if (drag_.dragging) OnLButtonUp(0, 0, 0);
+}
+
 void QuickPanel::OnLButtonUp(float x_dip, float y_dip, WPARAM keys) noexcept {
     if (drag_.dragging) {
         const bool was_master  = drag_.is_master;
@@ -1287,10 +1366,14 @@ void QuickPanel::OnLButtonUp(float x_dip, float y_dip, WPARAM keys) noexcept {
             const int h_dip = static_cast<int>(std::lround(PxToDip(cur_rc.bottom - cur_rc.top)));
             cb_.on_height_committed(cb_ctx_, std::clamp(h_dip, static_cast<int>(kMinHeightDip), static_cast<int>(kMaxHeightDip)));
         } else if ((prev_drag == WindowDragKind::MoveWindow || was_reposition) && cb_.on_custom_pos_committed) {
-            // Divide by primary monitor DPI scale to stay 100% consistent with ComputeTaskbarAnchoredRect
+            // Divide by primary monitor DPI scale to stay 100% consistent with ComputeTaskbarAnchoredRect.
+            // Preserve negative coordinates for monitors positioned left of / above the primary display.
             const float primary_scale = PrimaryMonitorDpiScale();
-            const int x_dip_pos = std::max(0, static_cast<int>(std::lround(static_cast<float>(cur_rc.left) / primary_scale)));
-            const int y_dip_pos = std::max(0, static_cast<int>(std::lround(static_cast<float>(cur_rc.top) / primary_scale)));
+            int x_dip_pos = static_cast<int>(std::lround(static_cast<float>(cur_rc.left) / primary_scale));
+            int y_dip_pos = static_cast<int>(std::lround(static_cast<float>(cur_rc.top) / primary_scale));
+            if (x_dip_pos == -1 && y_dip_pos == -1) {
+                x_dip_pos = 0; // Avoid colliding with legacy (-1, -1) unset sentinel
+            }
             reposition_mode_ = false;
             cb_.on_custom_pos_committed(cb_ctx_, x_dip_pos, y_dip_pos);
             InvalidateRender();
@@ -1362,48 +1445,51 @@ void QuickPanel::ActivateHitItem(const HitItem& hit, bool ctrl_down) noexcept {
             expanded_pid_       = hit.id;
             expand_duration_ms_ = kExpandDurationMs;
         }
-        expand_start_ms_  = ::GetTickCount64();
+        expand_start_qpc_ = QueryQpcNow();
         expand_animating_ = true;
         expand_progress_  = 0.0f;
         InvalidateRender();
         break;
     case HitKind::AppRouteOutput: {
         if (!snap_) break;
-        const wchar_t* app_key = L"";
-        std::wstring cur_primary;
-        for (const auto& app : snap_->apps) {
-            if (app.pid == hit.id) {
-                app_key     = app.app_identity_key.c_str();
-                cur_primary = app.routed_render_id;
-                break;
-            }
+        const sr::audio::AppAudioInfo* app = nullptr;
+        for (const auto& entry : snap_->apps) {
+            if (entry.pid == hit.id) { app = &entry; break; }
         }
+        if (!app) break;
+        const auto* app_key = app->app_identity_key.c_str();
         if (hit.sub_id < 0) {
             if (cb_.on_set_app_route) {
                 cb_.on_set_app_route(cb_ctx_, hit.id, sr::audio::DataFlow::Render, L"", app_key);
             }
-        } else {
-            std::vector<const sr::audio::EndpointInfo*> visible;
+            break;
+        }
+        const auto idx = static_cast<size_t>(hit.sub_id);
+        // Use the same visible order and all-hidden fallback as the drawer.
+        const sr::audio::EndpointInfo* target = nullptr;
+        size_t count = 0;
+        for (const auto& ep : snap_->render_endpoints) {
+            if (ep.available && !IsEndpointHidden(cfg_, ep.id) && count++ == idx) {
+                target = &ep;
+                break;
+            }
+        }
+        if (!count) {
             for (const auto& ep : snap_->render_endpoints) {
-                if (ep.available && !IsEndpointHidden(cfg_, ep.id)) visible.push_back(&ep);
+                if (ep.available && count++ == idx) { target = &ep; break; }
             }
-            if (visible.empty()) {
-                for (const auto& ep : snap_->render_endpoints) {
-                    if (ep.available) visible.push_back(&ep);
-                }
+        }
+        if (!target) break;
+        if (ctrl_down) {
+            const auto& primary = app->routed_render_id.empty() ? snap_->default_render_id : app->routed_render_id;
+            // An existing mirror may temporarily coincide with the native
+            // output after hotplug. Allow deselecting it while suspended.
+            if (cb_.on_toggle_app_mirror &&
+                (!WideEqCI(target->id, primary) || AppHasMirrorSink(*app, target->id))) {
+                cb_.on_toggle_app_mirror(cb_ctx_, hit.id, target->id.c_str());
             }
-            const auto idx = static_cast<size_t>(hit.sub_id);
-            if (idx < visible.size()) {
-                const std::wstring& target_id = visible[idx]->id;
-                const bool is_primary = cur_primary.empty()
-                    ? WideEqCI(target_id, snap_->default_render_id)
-                    : WideEqCI(target_id, cur_primary);
-                if (ctrl_down && !is_primary && cb_.on_toggle_app_mirror) {
-                    cb_.on_toggle_app_mirror(cb_ctx_, hit.id, target_id.c_str());
-                } else if (cb_.on_set_app_route) {
-                    cb_.on_set_app_route(cb_ctx_, hit.id, sr::audio::DataFlow::Render, target_id.c_str(), app_key);
-                }
-            }
+        } else if (cb_.on_set_app_route) {
+            cb_.on_set_app_route(cb_ctx_, hit.id, sr::audio::DataFlow::Render, target->id.c_str(), app_key);
         }
         break;
     }
@@ -1423,32 +1509,8 @@ void QuickPanel::OnRButtonUp(float x_dip, float y_dip, WPARAM /*keys*/) noexcept
     const HitItem* hit = hits_.HitTest(x_dip, y_dip);
     if (hit == nullptr) return;
 
-    // Right-click on non-primary playback device pill toggles real-time App Forwarding mirror (core always-on feature)
-    if (hit->kind == HitKind::AppRouteOutput && hit->sub_id >= 0 &&
-        cb_.on_toggle_app_mirror) {
-        std::wstring cur_primary;
-        for (const auto& app : snap_->apps) {
-            if (app.pid == hit->id) { cur_primary = app.routed_render_id; break; }
-        }
-        std::vector<const sr::audio::EndpointInfo*> visible;
-        for (const auto& ep : snap_->render_endpoints) {
-            if (ep.available && !IsEndpointHidden(cfg_, ep.id)) visible.push_back(&ep);
-        }
-        if (visible.empty()) {
-            for (const auto& ep : snap_->render_endpoints) {
-                if (ep.available) visible.push_back(&ep);
-            }
-        }
-        const auto idx = static_cast<size_t>(hit->sub_id);
-        if (idx < visible.size()) {
-            const std::wstring& target_id = visible[idx]->id;
-            const bool is_primary = cur_primary.empty()
-                ? WideEqCI(target_id, snap_->default_render_id)
-                : WideEqCI(target_id, cur_primary);
-            if (!is_primary) {
-                cb_.on_toggle_app_mirror(cb_ctx_, hit->id, target_id.c_str());
-            }
-        }
+    if (hit->kind == HitKind::AppRouteOutput && hit->sub_id >= 0) {
+        ActivateHitItem(*hit, true);
         return;
     }
 
@@ -1467,12 +1529,16 @@ void QuickPanel::OnRButtonUp(float x_dip, float y_dip, WPARAM /*keys*/) noexcept
         }
         if (!def_ep && !snap_->render_endpoints.empty()) def_ep = &snap_->render_endpoints[0];
         if (def_ep) {
-            cb_.on_open_volume_preset(cb_ctx_, screen_pt, true, 0, def_ep->id.c_str(), def_ep->volume_scalar, def_ep->muted);
+            cb_.on_open_volume_preset(
+                cb_ctx_, screen_pt, true, 0, def_ep->id.c_str(),
+                EffectiveMasterVolume(*def_ep), EffectiveMasterMuted(*def_ep));
         }
     } else if (hit->kind == HitKind::AppSlider || hit->kind == HitKind::AppMute) {
         for (const auto& app : snap_->apps) {
             if (app.pid == hit->id) {
-                cb_.on_open_volume_preset(cb_ctx_, screen_pt, false, app.pid, L"", app.render_volume, app.render_muted);
+                cb_.on_open_volume_preset(
+                    cb_ctx_, screen_pt, false, app.pid, L"",
+                    EffectiveAppVolume(app), app.render_muted);
                 break;
             }
         }
@@ -1491,6 +1557,7 @@ void QuickPanel::OnMouseWheel(float x_dip, float y_dip, int delta, WPARAM /*keys
                 break;
             }
         }
+        if (!def_ep && !snap_->render_endpoints.empty()) def_ep = &snap_->render_endpoints[0];
         if (def_ep) {
             const float next = std::clamp(EffectiveMasterVolume(*def_ep) + static_cast<float>(step) * 0.01f, 0.0f, 1.0f);
             cb_.on_set_endpoint_volume(cb_ctx_, def_ep->id.c_str(), sr::audio::DataFlow::Render, next, sr::audio::MuteOp::Unchanged, next_drag_ver_++);
@@ -1500,7 +1567,15 @@ void QuickPanel::OnMouseWheel(float x_dip, float y_dip, int delta, WPARAM /*keys
         for (const auto& app : snap_->apps) {
             if (app.pid == hit->id) {
                 const float next = std::clamp(EffectiveAppVolume(app) + static_cast<float>(step) * 0.01f, 0.0f, 1.0f);
-                cb_.on_set_app_volume(cb_ctx_, app.pid, next, sr::audio::MuteOp::Unchanged, next_drag_ver_++);
+                const uint32_t ver = next_drag_ver_++;
+                drag_.is_master        = false;
+                drag_.pid              = app.pid;
+                drag_.optimistic_val   = next;
+                drag_.drag_version     = ver;
+                drag_.holding_guard    = true;
+                drag_.guard_until_tick = ::GetTickCount64() + kDragGuardTimeoutMs;
+                cb_.on_set_app_volume(cb_ctx_, app.pid, next, sr::audio::MuteOp::Unchanged, ver);
+                InvalidateRender();
                 return;
             }
         }
@@ -1558,7 +1633,15 @@ bool QuickPanel::AdjustFocusedSliderByPercent(int delta_pct, bool absolute) noex
             if (app.pid == focus_item_.id) {
                 const float cur  = EffectiveAppVolume(app);
                 const float next = std::clamp(absolute ? (static_cast<float>(delta_pct) * 0.01f) : (cur + static_cast<float>(delta_pct) * 0.01f), 0.0f, 1.0f);
-                cb_.on_set_app_volume(cb_ctx_, app.pid, next, sr::audio::MuteOp::Unchanged, next_drag_ver_++);
+                const uint32_t ver = next_drag_ver_++;
+                drag_.is_master        = false;
+                drag_.pid              = app.pid;
+                drag_.optimistic_val   = next;
+                drag_.drag_version     = ver;
+                drag_.holding_guard    = true;
+                drag_.guard_until_tick = ::GetTickCount64() + kDragGuardTimeoutMs;
+                cb_.on_set_app_volume(cb_ctx_, app.pid, next, sr::audio::MuteOp::Unchanged, ver);
+                InvalidateRender();
                 return true;
             }
         }

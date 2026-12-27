@@ -9,22 +9,6 @@ namespace sr::ui {
 
 namespace {
 
-int64_t QueryQpcNow() noexcept {
-    LARGE_INTEGER li{};
-    ::QueryPerformanceCounter(&li);
-    return li.QuadPart;
-}
-
-double QueryQpcFreqMs() noexcept {
-    static double s_freq_ms = 0.0;
-    if (s_freq_ms <= 0.0) {
-        LARGE_INTEGER freq{};
-        ::QueryPerformanceFrequency(&freq);
-        s_freq_ms = (freq.QuadPart > 0) ? (static_cast<double>(freq.QuadPart) / 1000.0) : 1.0;
-    }
-    return s_freq_ms;
-}
-
 bool ClientAreaAnimationsEnabled() noexcept {
     BOOL enabled = TRUE;
     if (::SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) != FALSE) {
@@ -34,6 +18,36 @@ bool ClientAreaAnimationsEnabled() noexcept {
 }
 
 } // namespace
+
+int64_t PanelWindowBase::QueryQpcNow() noexcept {
+    LARGE_INTEGER li{};
+    ::QueryPerformanceCounter(&li);
+    return li.QuadPart;
+}
+
+double PanelWindowBase::QueryQpcFreqMs() noexcept {
+    static double s_freq_ms = 0.0;
+    if (s_freq_ms <= 0.0) {
+        LARGE_INTEGER freq{};
+        ::QueryPerformanceFrequency(&freq);
+        s_freq_ms = (freq.QuadPart > 0) ? (static_cast<double>(freq.QuadPart) / 1000.0) : 1.0;
+    }
+    return s_freq_ms;
+}
+
+float PanelWindowBase::StepFrameDeltaSec(int64_t& last_qpc) noexcept {
+    const int64_t now = QueryQpcNow();
+    if (last_qpc <= 0 || now <= last_qpc) {
+        last_qpc = now;
+        return 0.0f;
+    }
+    const double ms = static_cast<double>(now - last_qpc) / QueryQpcFreqMs();
+    last_qpc = now;
+    if (ms < 0.25) {
+        return 0.0f;
+    }
+    return std::clamp(static_cast<float>(ms * 0.001), 0.0005f, 0.1f);
+}
 
 int PanelWindowBase::DipToPx(float dip) const noexcept {
     return std::max(1, static_cast<int>(std::lround(dip * dpi_ / 96.0f)));
@@ -373,6 +387,7 @@ void PanelWindowBase::HidePanel() noexcept {
     tracking_mouse_ = false;
     last_mouse_x_   = -1.0f;
     last_mouse_y_   = -1.0f;
+    OnHidePanel();
 }
 
 void PanelWindowBase::ReleaseSurface(GpuContext* gpu) noexcept {
@@ -520,6 +535,10 @@ LRESULT PanelWindowBase::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         return ::DefWindowProcW(hwnd, msg, wParam, lParam);
 
+    case WM_CAPTURECHANGED:
+        OnCaptureLost();
+        return 0;
+
     case WM_LBUTTONDOWN:
         last_mouse_x_ = PxToDip(GET_X_LPARAM(lParam));
         last_mouse_y_ = PxToDip(GET_Y_LPARAM(lParam));
@@ -557,6 +576,15 @@ LRESULT PanelWindowBase::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_SYSKEYDOWN:
         OnSysKeyDown(wParam, lParam);
         return 0;
+
+    case WM_SYSCHAR: {
+        bool handled = false;
+        OnSysChar(wParam, lParam, handled);
+        if (handled) {
+            return 0;
+        }
+        return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
 
     default:
         return ::DefWindowProcW(hwnd, msg, wParam, lParam);

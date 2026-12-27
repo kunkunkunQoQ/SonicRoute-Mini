@@ -70,50 +70,64 @@ HICON LoadIconFromSpec(std::wstring_view raw_path) noexcept {
     return nullptr;
 }
 
-// Pure-C++ bilinear resample of BGRA image to 32x32 + alpha premultiplication
+// Pure-C++ premultiplied-alpha resample into an inner 30x30 region with a 1px transparent gutter
+// inside the 32x32 atlas slot. Premultiplying RGB before filtering eliminates dark edge halos around
+// bright anti-aliased icons, and the 1px gutter prevents bilinear bleed into neighboring atlas slots.
 void ResampleAndPremul32(
     const uint32_t* src,
     int             sw,
     int             sh,
     uint32_t (&dst)[32u * 32u]) noexcept {
-    for (int dy = 0; dy < 32; ++dy) {
-        const float fy = (static_cast<float>(dy) + 0.5f) * static_cast<float>(sh) / 32.0f - 0.5f;
+    std::memset(dst, 0, sizeof(dst));
+    if (src == nullptr || sw <= 0 || sh <= 0) {
+        return;
+    }
+
+    constexpr int kPad = 1;
+    constexpr int kInner = 30; // [1..31) inside 32x32 slot
+
+    auto premul_tap = [](uint32_t px, float& pr, float& pg, float& pb, float& pa) noexcept {
+        pa = static_cast<float>((px >> 24) & 0xFFu);
+        const float af = pa * (1.0f / 255.0f);
+        pr = static_cast<float>((px >> 16) & 0xFFu) * af;
+        pg = static_cast<float>((px >> 8)  & 0xFFu) * af;
+        pb = static_cast<float>(px & 0xFFu)         * af;
+    };
+
+    for (int dy = 0; dy < kInner; ++dy) {
+        const float fy = (static_cast<float>(dy) + 0.5f) * static_cast<float>(sh) / static_cast<float>(kInner) - 0.5f;
         const int y0   = std::clamp(static_cast<int>(fy), 0, sh - 1);
         const int y1   = std::clamp(y0 + 1, 0, sh - 1);
         const float wy = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
 
-        for (int dx = 0; dx < 32; ++dx) {
-            const float fx = (static_cast<float>(dx) + 0.5f) * static_cast<float>(sw) / 32.0f - 0.5f;
+        for (int dx = 0; dx < kInner; ++dx) {
+            const float fx = (static_cast<float>(dx) + 0.5f) * static_cast<float>(sw) / static_cast<float>(kInner) - 0.5f;
             const int x0   = std::clamp(static_cast<int>(fx), 0, sw - 1);
             const int x1   = std::clamp(x0 + 1, 0, sw - 1);
             const float wx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
 
-            const uint32_t p00 = src[static_cast<size_t>(y0) * static_cast<size_t>(sw) + static_cast<size_t>(x0)];
-            const uint32_t p10 = src[static_cast<size_t>(y0) * static_cast<size_t>(sw) + static_cast<size_t>(x1)];
-            const uint32_t p01 = src[static_cast<size_t>(y1) * static_cast<size_t>(sw) + static_cast<size_t>(x0)];
-            const uint32_t p11 = src[static_cast<size_t>(y1) * static_cast<size_t>(sw) + static_cast<size_t>(x1)];
+            float r00, g00, b00, a00;
+            float r10, g10, b10, a10;
+            float r01, g01, b01, a01;
+            float r11, g11, b11, a11;
+            premul_tap(src[static_cast<size_t>(y0) * static_cast<size_t>(sw) + static_cast<size_t>(x0)], r00, g00, b00, a00);
+            premul_tap(src[static_cast<size_t>(y0) * static_cast<size_t>(sw) + static_cast<size_t>(x1)], r10, g10, b10, a10);
+            premul_tap(src[static_cast<size_t>(y1) * static_cast<size_t>(sw) + static_cast<size_t>(x0)], r01, g01, b01, a01);
+            premul_tap(src[static_cast<size_t>(y1) * static_cast<size_t>(sw) + static_cast<size_t>(x1)], r11, g11, b11, a11);
 
-            auto bilerp_ch = [&](int shift) noexcept -> float {
-                const float c00 = static_cast<float>((p00 >> shift) & 0xFFu);
-                const float c10 = static_cast<float>((p10 >> shift) & 0xFFu);
-                const float c01 = static_cast<float>((p01 >> shift) & 0xFFu);
-                const float c11 = static_cast<float>((p11 >> shift) & 0xFFu);
+            auto lerp2 = [&](float c00, float c10, float c01, float c11) noexcept -> float {
                 const float top = c00 + (c10 - c00) * wx;
                 const float bot = c01 + (c11 - c01) * wx;
                 return top + (bot - top) * wy;
             };
 
-            const float af = bilerp_ch(24);
-            const float rf = bilerp_ch(16);
-            const float gf = bilerp_ch(8);
-            const float bf = bilerp_ch(0);
+            const uint32_t a = static_cast<uint32_t>(std::clamp(lerp2(a00, a10, a01, a11) + 0.5f, 0.0f, 255.0f));
+            const uint32_t r = static_cast<uint32_t>(std::clamp(lerp2(r00, r10, r01, r11) + 0.5f, 0.0f, static_cast<float>(a)));
+            const uint32_t g = static_cast<uint32_t>(std::clamp(lerp2(g00, g10, g01, g11) + 0.5f, 0.0f, static_cast<float>(a)));
+            const uint32_t b = static_cast<uint32_t>(std::clamp(lerp2(b00, b10, b01, b11) + 0.5f, 0.0f, static_cast<float>(a)));
 
-            const uint32_t a = static_cast<uint32_t>(std::clamp(af + 0.5f, 0.0f, 255.0f));
-            const uint32_t r = static_cast<uint32_t>(std::clamp((rf * af) / 255.0f + 0.5f, 0.0f, 255.0f));
-            const uint32_t g = static_cast<uint32_t>(std::clamp((gf * af) / 255.0f + 0.5f, 0.0f, 255.0f));
-            const uint32_t b = static_cast<uint32_t>(std::clamp((bf * af) / 255.0f + 0.5f, 0.0f, 255.0f));
-
-            dst[static_cast<size_t>(dy) * 32u + static_cast<size_t>(dx)] = (a << 24) | (r << 16) | (g << 8) | b;
+            dst[static_cast<size_t>(dy + kPad) * 32u + static_cast<size_t>(dx + kPad)] =
+                (a << 24) | (r << 16) | (g << 8) | b;
         }
     }
 }
@@ -168,9 +182,9 @@ void IconAtlas::Shutdown() noexcept {
             worker->completed.clear();
         }
         worker->cv.WakeAll();
-        // A shell extension may outlive this timeout. Its thread keeps only the
-        // retired queue alive, with notifications disabled under the same lock.
-        (void)::WaitForSingleObject(worker_thread_.Get(), 3000);
+        // Keep UI thread responsive: WorkerState is shared_ptr-owned and safely detaches if a
+        // slow shell extension is still inside SHGetFileInfoW. Wait only briefly here.
+        (void)::WaitForSingleObject(worker_thread_.Get(), 100);
         worker_thread_.Reset();
     }
 
@@ -185,10 +199,11 @@ AtlasUvRect IconAtlas::RectForSlot(uint32_t slot_idx) noexcept {
     const uint32_t gx = slot_idx % kGridDim;
     const uint32_t gy = slot_idx / kGridDim;
     AtlasUvRect r{};
-    r.left   = static_cast<float>(gx * kSlotSize);
-    r.top    = static_cast<float>(gy * kSlotSize);
-    r.right  = r.left + static_cast<float>(kSlotSize);
-    r.bottom = r.top + static_cast<float>(kSlotSize);
+    // Inset by the 1px transparent gutter on every side to eliminate linear-filter edge bleed.
+    r.left   = static_cast<float>(gx * kSlotSize) + 1.0f;
+    r.top    = static_cast<float>(gy * kSlotSize) + 1.0f;
+    r.right  = static_cast<float>((gx + 1u) * kSlotSize) - 1.0f;
+    r.bottom = static_cast<float>((gy + 1u) * kSlotSize) - 1.0f;
     r.valid  = true;
     return r;
 }

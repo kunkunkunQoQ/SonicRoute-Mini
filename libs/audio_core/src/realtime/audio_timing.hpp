@@ -76,6 +76,8 @@ public:
     static constexpr double kMaxFastDeviation   = 0.0055;
     static constexpr double kFastErrorMs        = 12.0;
     static constexpr double kMaxSlewPerSec      = 0.05; // 0.0005 per 10 ms
+    static constexpr double kDeadbandMs         = 1.0;
+    static constexpr double kEmaTauSec          = 0.18; // low-pass attenuates 100 Hz capture/render sawtooth
 
     AudioDriftController() noexcept = default;
 
@@ -84,12 +86,15 @@ public:
     double Ratio() const noexcept { return ratio_; }
 
 private:
-    double integral_ = 0.0;
-    double ratio_    = 1.0;
+    double filtered_err_ms_ = 0.0;
+    bool   has_filter_      = false;
+    double integral_        = 0.0;
+    double ratio_           = 1.0;
 };
 
 // Multi-output latency alignment cluster (configurable 0..80 ms spread, default 45 ms).
 // Control-plane SRWLOCK ONLY (RT threads read computed lead_frames via atomic RtParamBlock).
+class RtParamBlock;
 class MirrorSyncCluster {
 public:
     static constexpr uint32_t kDefaultSpreadMs = 45u;
@@ -104,7 +109,9 @@ public:
     void     SetSpreadMs(uint32_t spread_ms) noexcept;
     uint32_t SpreadMs() const noexcept;
 
-    void     RegisterSink(uint64_t sink_id, double latency_ms, uint32_t sample_rate_hz) noexcept;
+    // A bound parameter block must stay alive until UnregisterSink returns.
+    void     RegisterSink(uint64_t sink_id, double latency_ms, uint32_t sample_rate_hz,
+                          RtParamBlock* params = nullptr) noexcept;
     void     UpdateSinkLatency(uint64_t sink_id, double latency_ms) noexcept;
     void     UnregisterSink(uint64_t sink_id) noexcept;
     uint16_t ComputeLeadFrames(uint64_t sink_id) const noexcept;
@@ -114,7 +121,11 @@ private:
         uint64_t sink_id        = 0u;
         double   latency_ms     = 0.0;
         uint32_t sample_rate_hz = 48000u;
+        RtParamBlock* params = nullptr;
     };
+
+    void PublishLeadsLocked() noexcept;
+    uint16_t ComputeLeadLocked(uint64_t sink_id) const noexcept;
 
     mutable SRWLOCK        lock_ = SRWLOCK_INIT;
     uint32_t               spread_ms_ = kDefaultSpreadMs;

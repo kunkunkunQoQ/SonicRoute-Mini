@@ -37,6 +37,7 @@ struct MiniSettingsCallbacks {
     void (*on_setting_toggle)(void* ctx, SettingToggleId id)                                                     = nullptr;
     void (*on_setting_opacity)(void* ctx, int opacity_percent)                                                   = nullptr;
     void (*on_setting_hotkey)(void* ctx, uint32_t mods, uint32_t vk)                                             = nullptr;
+    void (*on_hotkey_recording_changed)(void* ctx, bool recording)                                               = nullptr;
     void (*on_trigger_adjust_pos)(void* ctx)                                                                     = nullptr;
     void (*on_reset_panel_pos)(void* ctx)                                                                        = nullptr;
     void (*on_open_data_folder)(void* ctx)                                                                       = nullptr;
@@ -94,17 +95,24 @@ public:
     [[nodiscard]] bool IsInlineEditActive() const noexcept { return inline_edit_.IsActive(); }
     [[nodiscard]] HWND InlineEditHostHwnd() const noexcept { return inline_edit_.HostHwnd(); }
     [[nodiscard]] HWND InlineEditHwnd() const noexcept { return inline_edit_.Hwnd(); }
-    [[nodiscard]] bool IsRecordingHotkey() const noexcept { return recording_hotkey_; }
+    [[nodiscard]] bool IsRecordingHotkey() const noexcept { return visible_ && recording_hotkey_; }
 
 protected:
     void OnRender(PanelSurface& surf, GpuContext& gpu) noexcept override;
+    void OnHidePanel() noexcept override;
     void OnPointerMove(float x_dip, float y_dip, WPARAM keys) noexcept override;
     void OnPointerLeave() noexcept override;
+    void OnCaptureLost() noexcept override {
+        dragging_opacity_ = false;
+        scrollbar_drag_ = false;
+        has_pressed_ = false;
+    }
     void OnLButtonDown(float x_dip, float y_dip, WPARAM keys) noexcept override;
     void OnLButtonUp(float x_dip, float y_dip, WPARAM keys) noexcept override;
     void OnMouseWheel(float x_dip, float y_dip, int delta, WPARAM keys) noexcept override;
     void OnKeyDown(WPARAM vk, LPARAM lparam) noexcept override;
     void OnSysKeyDown(WPARAM vk, LPARAM lparam) noexcept override;
+    void OnSysChar(WPARAM ch, LPARAM lparam, bool& handled) noexcept override;
     void OnEscapePressed() noexcept override;
     void OnDeviceLostDetected() noexcept override;
     [[nodiscard]] bool PreferShadowFreeCorners() const noexcept override { return true; }
@@ -116,6 +124,7 @@ private:
     void RenderStickyFooter(PanelSurface& surf, GpuContext& gpu, RectF footer_rc) noexcept;
     void ApplyDevicesInitialFoldState(bool fresh_open) noexcept;
     void DispatchOpacityDrag(float x_dip) noexcept;
+    void SetRecordingHotkey(bool active) noexcept;
     void HandleHotkeyCapture(WPARAM vk) noexcept;
 
     static void OnInlineEditDoneThunk(void* ctx, const std::wstring& dev_id, const std::wstring& text, bool committed);
@@ -129,11 +138,13 @@ private:
     sr::platform::MiniConfig      cfg_{};
     ThemePalette                  pal_{};
 
-    bool                          recording_hotkey_   = false;
-    bool                          devices_expanded_   = false;
-    bool                          dragging_opacity_   = false;
+    bool                          recording_hotkey_      = false;
+    bool                          swallow_next_syschar_  = false;
+    bool                          devices_expanded_      = false;
+    bool                          dragging_opacity_      = false;
     RectF                         opacity_slider_rc_{};
-    int                           optimistic_opacity_ = 50;
+    int                           optimistic_opacity_    = 50;
+    std::wstring                  inline_edit_dev_on_down_;
 
     HitMap                        hits_;
     HitItem                       hover_item_{};

@@ -56,6 +56,9 @@ public:
     // DeviceLost recovery: 2 HW retries within 5s window -> WARP fallback.
     [[nodiscard]] bool HandleDeviceLost() noexcept;
 
+    // Allows HW rendering to be re-probed after display topology change / power resume.
+    void ResetWarpFallback() noexcept;
+
     [[nodiscard]] GpuState State() const noexcept { return state_; }
     [[nodiscard]] GpuContext* Gpu() noexcept { return gpu_.get(); }
     [[nodiscard]] IconAtlas* Icons() noexcept { return icons_.get(); }

@@ -49,6 +49,27 @@ bool GpuLifecycleController::EnsureWarm() noexcept {
         hooks_.on_kill_timer(hook_ctx_);
     }
 
+    if (gpu_ && gpu_->IsReady()) {
+        // Detect silent GPU TDR / driver update that happened while in CooldownA/B.
+        auto* d3d = gpu_->D3dDevice();
+        if (d3d != nullptr && FAILED(d3d->GetDeviceRemovedReason())) {
+            sr::platform::LogFmt(
+                sr::platform::LogLevel::Warn,
+                "gpu",
+                "EnsureWarm detected removed D3D device (reason=0x%08lX); recreating",
+                static_cast<unsigned long>(d3d->GetDeviceRemovedReason()));
+            if (hooks_.on_release_surfaces) {
+                hooks_.on_release_surfaces(hook_ctx_);
+            }
+            if (icons_) {
+                icons_->Shutdown();
+                icons_.reset();
+            }
+            gpu_->Shutdown();
+            gpu_.reset();
+        }
+    }
+
     if (!gpu_ || !gpu_->IsReady()) {
         gpu_.reset(new (std::nothrow) GpuContext());
         if (!gpu_ || !gpu_->Initialize(force_warp_)) {
@@ -103,7 +124,16 @@ void GpuLifecycleController::OnCooldownTimerFired() noexcept {
     if (state_ == GpuState::CooldownB) {
         sr::platform::Log(sr::platform::LogLevel::Info, "gpu", "State -> Reclaimed -> Dormant (T+20s full VRAM teardown)");
         ReclaimAllNow();
+        // After a full dormant reclamation cycle, allow HW rendering to be re-probed on next open
+        // so transient driver installs/TDR storms don't permanently latch CPU WARP.
+        ResetWarpFallback();
     }
+}
+
+void GpuLifecycleController::ResetWarpFallback() noexcept {
+    force_warp_            = false;
+    device_lost_count_     = 0;
+    device_lost_window_ts_ = 0;
 }
 
 void GpuLifecycleController::ReclaimAllNow() noexcept {
